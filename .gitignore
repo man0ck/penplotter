@@ -1,0 +1,6 @@
+# Ignore compiled binaries and object files
+plotter
+*.o
+plotter_log.txt
+*.png
+.vscode
