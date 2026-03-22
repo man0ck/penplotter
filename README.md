@@ -1,3 +1,21 @@
+<p align="center">
+  <table border="0" cellpadding="10" cellspacing="0" style="border: none; margin-left: auto; margin-right: auto;">
+    <tr>
+      <td valign="bottom" width="50%" style="border: none; text-align: center;">
+        <img src="https://github.com/user-attachments/assets/986eb6a7-c4bb-481a-ae74-7be6e8de2fb5" width="400" alt="Close-up of the pen plotter assembly" style="border-radius: 8px;">
+        <br>
+         </br>
+        <em>Figure 1: The modified tool head and pen holder.</em>
+      </td>
+      <td valign="bottom" width="50%" style="border: none; text-align: center;">
+        <img src="https://github.com/user-attachments/assets/373d6648-7dd4-4f04-af48-820adbe727ee" width="400" alt="Final printed pointillism artwork" style="border-radius: 8px;">
+        <br>
+        <em>Figure 2: Final pointillism output on paper.</em>
+      </td>
+    </tr>
+  </table>
+</p>
+
 # CNC Pen Plotter Controller (v1.0)
 
 A lightweight, POSIX-compliant C program that converts standard images into G-code and streams it directly to a 3D printer (e.g., Creality Ender 3) via USB serial communication. It repurposes a standard 3D printer into a high-precision 2D pen plotter.
