@@ -16,73 +16,109 @@
   </table>
 </p>
 
-# CNC Pen Plotter Controller (v1.0)
+# CNC Pen Plotter Controller (v2.0)
 
-A lightweight, POSIX-compliant C program that converts standard images into G-code and streams it directly to a 3D printer (e.g., Creality Ender 3) via USB serial communication. It repurposes a standard 3D printer into a high-precision 2D pen plotter.
+A lightweight, modular, POSIX-compliant C application that converts images into pointillism G-code and streams it directly to a 3D printer (e.g., Creality Ender 3) via USB serial communication. It repurposes a standard FDM 3D printer into a high-precision single- or multi-color 2D pen plotter.
 
 ## Key Features
-* **Direct Serial Streaming:** No need to save G-code to an SD card. The program handles asynchronous, blocking serial communication directly with the Marlin firmware.
-* **Boustrophedon Toolpath:** Optimizes printing time by using a zigzag path (left-to-right, then right-to-left), eliminating wasteful return travels.
-* **Two-Pass ETA Calculation:** Performs a memory-level pre-scan to count actual printable dots, ensuring a highly accurate Estimated Time of Arrival (ETA) that ignores empty white space.
-* **Virtual Zero Plane:** Abstracts the physical printer height. You clamp the pen at `Z=0.0` (paper surface) and adjust the drawing pressure dynamically via the command line.
+* **Multi-Color Channel Separation:** Supports monochrome (`mono`) as well as multi-pass color plotting (`rgb`, `rgbk`, `cmyk`). Uses chroma/luminance analysis and deterministic 4x4 Bayer pointillist mixing so at most one pen touches any coordinate—preventing paper over-saturation and nib contamination.
+* **Hardware-Safe Multi-Pass Pen Swaps:** Automatically orders passes from lightest to darkest ink, skips empty color channels (`0` dots), and re-homes axes (`G28`) between pen changes to eliminate accumulated Z-leadscrew backlash or accidental belt shifts during manual handling.
+* **Direct Serial Streaming:** Streams G-code directly to Marlin firmware over 115200 baud UART with synchronous `ok` flow control and full TX/RX logging.
+* **Boustrophedon Toolpath:** Minimizes travel overhead via row-by-row zigzag pathing (left-to-right, then right-to-left).
+* **Pause-Isolated Multi-Pass ETA:** Pre-scans all color layers up front and excludes manual calibration/pen-change pauses from runtime timing for accurate per-layer and total ETAs.
+* **Virtual Zero Plane:** Abstracts physical nozzle height (`Z=10.0 mm`) so pens are calibrated directly against the paper surface while drawing pressure is tuned via `<z_offset>`.
+
+---
+
+## Project Architecture
+
+```text
+├── include/
+│   ├── config.h      # Bed geometry, Z safety planes, feedrates, and thresholds
+│   ├── serial.h      # POSIX UART connection & G-code TX/RX interface
+│   ├── image.h       # Image loading, bed aspect-ratio scaling, RGBA block sampling
+│   ├── color.h       # Channel analysis (MONO/RGB/RGBK/CMYK) & multi-pass planning
+│   ├── plotter.h     # CNC homing, pen-swap calibration, and Boustrophedon execution
+│   ├── ui.h          # CLI argument parsing, operator prompts, and live ETA display
+│   └── stb_image.h   # Single-header image decoder library
+├── src/
+│   ├── main.c        # Application lifecycle & orchestration
+│   ├── serial.c      # UART termios configuration and synchronous command streaming
+│   ├── image.c       # Downsampling and alpha-over-white compositing
+│   ├── color.c       # Chromatic separation and 4x4 Bayer pointillist assignment
+│   ├── plotter.c     # Hardware motion sequences and per-color plotting loops
+│   └── ui.c          # Terminal UI and input validation
+└── Makefile          # Out-of-source build into build/ producing ./plotter
+```
+
+---
 
 ## Requirements
 * **Hardware:** 3D Printer running Marlin firmware (or compatible), a custom pen mount, and a USB connection to the host.
 * **Software:** A POSIX-compliant OS (Linux, macOS), GCC, and `make`.
-* **Dependencies:** `stb_image.h` (single-file public domain image loader for C/C++).
+* **Dependencies:** Bundled `include/stb_image.h` (public domain image loader).
 
 ## Compilation
 
-Ensure `stb_image.h`, `plotter.c`, and the `Makefile` are in the same directory. Open your terminal and run:
+Open your terminal in the repository root and run:
 
 ```bash
 make
 ```
-This will compile the project with `-O3` optimizations and create the `plotter` executable.
+This compiles all modules in `src/` with `-O3` optimizations into `build/` and links the `plotter` executable. Run `make clean` to remove build artifacts.
 
 ---
 
 ## Usage & Command Line Arguments
 
-The program requires exactly three arguments to run:
-
 ```bash
-./plotter <serial_port> <image_file> <z_offset>
+./plotter <serial_port> <image_file> <z_offset> [color_mode]
 ```
 
 ### 1. `<serial_port>`
-The absolute path to your printer's USB serial interface.
+The path to your printer's USB serial interface.
 * **Linux:** Usually `/dev/ttyUSB0` or `/dev/ttyACM0`. *(Note: Ensure your user is in the `dialout` group: `sudo usermod -aG dialout $USER`)*.
 * **macOS:** Usually `/dev/cu.usbserial-...` or `/dev/cu.usbmodem...`.
-* **Windows (WSL/MinGW):** `COM3`, `COM4`, etc.
 
 ### 2. `<image_file>`
-The path to the image you want to plot (e.g., `design.png`, `logo.jpg`). The program automatically scales images down to fit the printable area (173x195 mm) while maintaining the aspect ratio.
+The path to the image you want to plot (e.g., `design.png`, `logo.jpg`). Images exceeding the usable print area (`173 x 195 mm`) are automatically scaled down while preserving aspect ratio. Transparent PNG regions are composited onto white paper.
 
 ### 3. `<z_offset>`
-The relative vertical offset from the paper surface in millimeters. The program uses a hardcoded safe height (Virtual Zero Plane) to calibrate the pen. 
-* **`0.0`**: The pen perfectly touches the paper without extra pressure.
-* **Negative values (e.g., `-0.1`, `-0.2`)**: Pushes the pen deeper into the paper. Use this to increase line thickness or ensure contact on slightly uneven print beds.
-* **Positive values (e.g., `0.1`)**: Lifts the pen slightly above the zero plane (e.g., for extremely sensitive fineliners).
-* *Safety Limit:* The offset is hard-capped between `-2.0` and `2.0` mm to prevent hardware damage.
+The relative vertical offset from the calibrated paper surface in millimeters:
+* **`0.0`**: The pen lightly touches the paper without extra pressure.
+* **Negative values (e.g., `-0.1`, `-0.2`)**: Presses the pen deeper into the paper to compensate for slight bed unevenness or increase dot weight.
+* **Positive values (e.g., `0.1`)**: Lifts the pen slightly above the zero plane for delicate fineliners.
+* *Safety Limit:* Strictly clamped between `-2.0` and `2.0` mm to protect rigid toolheads.
 
-**Example execution:**
+### 4. `[color_mode]` *(optional, default: `mono`)*
+Selects how image channels are analyzed and separated into pen passes:
+* **`mono`**: Single-pass grayscale threshold using a **BLACK** pen (classic behavior).
+* **`rgb`**: 3-pass additive primary separation (**RED** → **GREEN** → **BLUE**).
+* **`rgbk`**: 4-pass separation (**RED** → **GREEN** → **BLUE** → **BLACK**) adding a dedicated black pass for crisp outlines, dark shadows, and neutral tones.
+* **`cmyk`**: 4-pass subtractive separation (**YELLOW** → **MAGENTA** → **CYAN** → **BLACK**) with under-color removal for standard process-color pens.
+
+**Example executions:**
 ```bash
+# Classic single-color black & white plot (defaults to mono)
 ./plotter /dev/ttyUSB0 my_artwork.png -0.15
+
+# 4-color RGB + Black plot
+./plotter /dev/ttyUSB0 color_illustration.png -0.10 rgbk
+
+# 4-color subtractive CMYK plot
+./plotter /dev/ttyUSB0 poster.png -0.10 cmyk
 ```
 
 ---
 
-## The Startup Process (Step-by-Step)
+## Startup & Multi-Color Workflow (Step-by-Step)
 
-Because the program interacts with physical mechanics, the initialization sequence requires brief manual intervention. Here is exactly what happens when you press Enter:
-
-1. **Connection & Homing:** The program opens the serial port, connects to the printer, and sends a `G28` command. The printer homes its X, Y, and Z axes.
-2. **Safe Travel:** The print head lifts to a safe height (Z=25.0) to avoid crashing into any bed clips.
-3. **Positioning:** The head moves to the designated tool-change coordinates (X=45.0, Y=35.0).
-4. **Lowering to Zero Plane:** The Z-axis lowers precisely to the Virtual Zero Plane (physically Z=10.0mm). 
-5. **Manual Intervention:** The terminal will pause and display an `>>> ACTION REQUIRED <<<` prompt.
-    * **Action:** Insert your pen into the 3D printer's mount. Let it slide down until the tip gently touches the paper. Tighten the mount screws.
-    * The printer is now perfectly calibrated to your paper height.
-6. **Execution:** Press `[ENTER]` in the terminal. The pen lifts slightly, travels to the first pixel coordinate, applies your defined `<z_offset>`, and begins plotting.
-7. **Completion:** Once finished, the pen is lifted to a safe parking height, the print bed is pushed forward (Y=190.0) for easy paper removal, and the serial connection is closed.
+1. **Pre-Scan & Channel Summary:** Before touching hardware, the program scales the image, classifies every grid cell, and prints the exact dot count for each color pass. Empty channels (`0` dots) are automatically marked to be skipped.
+2. **Connection & Homing:** Opens the serial port, sends `G28` to home X, Y, and Z, and disables the Marlin stepper idle timeout (`M84 S0`) so motors hold position during calibration. *(Ensure no pen is clamped before initial homing).*
+3. **Safe Travel & Zero-Plane Positioning:** Lifts to `Z=25.0 mm` to clear bed clips, moves to `(X=45.0, Y=35.0)`, lowers to the Virtual Zero Plane (`Z=10.0 mm`), and waits for physical motion completion (`M400`).
+4. **Pen Calibration (`>>> ACTION REQUIRED <<<`):** Insert the requested pen color so the tip lightly touches the paper, tighten the mount screws, and press `[ENTER]`.
+5. **Pass Execution:** The pen retracts by `1.5 mm`, plots all dots for the active color channel along a Boustrophedon path, and displays live pass and total ETAs.
+6. **Multi-Color Tool Change *(when multiple channels are active)*:**
+   * The carriage lifts to `Z=25.0 mm` at `(X=45.0, Y=35.0)` and prompts you to **remove the finished pen** first.
+   * Once confirmed with `[ENTER]`, the printer runs `G28` again to zero out any Z-leadscrew backlash or hand nudges on the belts, returns to `Z=10.0 mm`, and prompts you to insert the next pen color.
+7. **Completion:** After the final active pass finishes, the head lifts to `Z=25.0 mm`, pushes the print bed forward (`Y=190.0 mm`) for easy paper removal, drains the motion buffer (`M400`), and closes the serial connection.

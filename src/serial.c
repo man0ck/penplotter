@@ -1,0 +1,155 @@
+#include "serial.h"
+#include "config.h"
+
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
+
+int serial_open(serial_conn_t *conn, const char *port_name, const char *log_path) {
+    if (conn == NULL || port_name == NULL || log_path == NULL) {
+        return -1;
+    }
+
+    conn->fd = -1;
+    conn->logfile = fopen(log_path, "w");
+    if (conn->logfile == NULL) {
+        perror("Could not create log file");
+        return -1;
+    }
+
+    int fd = open(port_name, O_RDWR | O_NOCTTY | O_SYNC);
+    if (fd < 0) {
+        perror("Failed to open serial port");
+        fclose(conn->logfile);
+        conn->logfile = NULL;
+        return -1;
+    }
+
+    struct termios tty;
+    if (tcgetattr(fd, &tty) != 0) {
+        perror("Failed to get serial attributes");
+        close(fd);
+        fclose(conn->logfile);
+        conn->logfile = NULL;
+        return -1;
+    }
+
+    cfsetospeed(&tty, B115200);
+    cfsetispeed(&tty, B115200);
+
+    tty.c_cflag |= (CLOCAL | CREAD);
+    tty.c_cflag &= ~PARENB;
+    tty.c_cflag &= ~CSTOPB;
+    tty.c_cflag &= ~CSIZE;
+    tty.c_cflag |= CS8;
+    tty.c_cflag &= ~CRTSCTS;
+    tty.c_lflag &= ~(ICANON | ECHO | ECHOE | ISIG);
+    tty.c_oflag &= ~OPOST;
+    tty.c_cc[VMIN] = 1;
+    tty.c_cc[VTIME] = 0;
+
+    if (tcsetattr(fd, TCSANOW, &tty) != 0) {
+        perror("Failed to configure serial port");
+        close(fd);
+        fclose(conn->logfile);
+        conn->logfile = NULL;
+        return -1;
+    }
+
+    conn->fd = fd;
+    fprintf(conn->logfile, "--- Start Plotter Communication ---\n");
+    fflush(conn->logfile);
+
+    sleep(SERIAL_BOOT_DELAY_SEC);
+    return 0;
+}
+
+int serial_send_gcode(serial_conn_t *conn, const char *cmd) {
+    if (conn == NULL || conn->fd < 0 || cmd == NULL) {
+        return -1;
+    }
+
+    char buf[512];
+    int pos = 0;
+
+    if (write(conn->fd, cmd, strlen(cmd)) < 0) {
+        perror("Error writing command to serial port");
+        return -1;
+    }
+    if (write(conn->fd, "\n", 1) < 0) {
+        perror("Error writing newline to serial port");
+        return -1;
+    }
+
+    if (conn->logfile != NULL) {
+        fprintf(conn->logfile, "TX: %s\n", cmd);
+        fflush(conn->logfile);
+    }
+
+    while (1) {
+        char c;
+        ssize_t n = read(conn->fd, &c, 1);
+
+        if (n > 0) {
+            buf[pos++] = c;
+            if (pos >= (int)sizeof(buf) - 1) {
+                fprintf(stderr, "Error: Serial RX buffer overflow\n");
+                return -1;
+            }
+
+            if (c == '\n') {
+                buf[pos] = '\0';
+                if (conn->logfile != NULL) {
+                    fprintf(conn->logfile, "RX: %s", buf);
+                    fflush(conn->logfile);
+                }
+
+                if (strncmp(buf, "ok", 2) == 0) {
+                    break;
+                }
+                pos = 0;
+            }
+        } else if (n < 0) {
+            perror("Error reading from serial port");
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+int serial_send_gcode_fmt(serial_conn_t *conn, const char *fmt, ...) {
+    char cmd[128];
+    va_list args;
+
+    va_start(args, fmt);
+    int written = vsnprintf(cmd, sizeof(cmd), fmt, args);
+    va_end(args);
+
+    if (written < 0 || written >= (int)sizeof(cmd)) {
+        fprintf(stderr, "Error: Formatted G-code command truncated or invalid\n");
+        return -1;
+    }
+
+    return serial_send_gcode(conn, cmd);
+}
+
+void serial_close(serial_conn_t *conn) {
+    if (conn == NULL) {
+        return;
+    }
+
+    if (conn->logfile != NULL) {
+        fprintf(conn->logfile, "--- End Plotter Communication ---\n");
+        fclose(conn->logfile);
+        conn->logfile = NULL;
+    }
+
+    if (conn->fd >= 0) {
+        close(conn->fd);
+        conn->fd = -1;
+    }
+}

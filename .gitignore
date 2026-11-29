@@ -1,6 +1,14 @@
-# Ignore compiled binaries and object files
+# Ignore compiled binaries and build artifacts
 plotter
+build/
 *.o
+
+# Ignore runtime logs and sample images
 plotter_log.txt
 *.png
+
+# Ignore local non-versioned documentation
+local_docs/
+
+# Ignore editor directories
 .vscode

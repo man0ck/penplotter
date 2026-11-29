@@ -1,35 +1,34 @@
 # --- Compiler Settings ---
-CC = gcc
-CFLAGS = -Wall -Wextra -O3 -std=gnu11
+CC      = gcc
+CFLAGS  = -Wall -Wextra -O3 -std=gnu11 -Iinclude
 LDFLAGS = -lm
 
-# --- Project Files ---
-TARGET = plotter
-SRCS = plotter.c
-OBJS = $(SRCS:.c=.o)
-HEADERS = stb_image.h
+# --- Project Structure ---
+TARGET    = plotter
+SRC_DIR   = src
+INC_DIR   = include
+BUILD_DIR = build
+
+SRCS    = $(wildcard $(SRC_DIR)/*.c)
+OBJS    = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
+HEADERS = $(wildcard $(INC_DIR)/*.h)
 
 # --- Default Target ---
-# Typing 'make' will invoke this target by default.
 all: $(TARGET)
 
 # --- Linking ---
-# Links the compiled object files into the final executable.
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $(TARGET) $(OBJS) $(LDFLAGS)
 
 # --- Compilation ---
-# Compiles the C source files into object files.
-# Recompiles automatically if plotter.c or stb_image.h changes.
-%.o: %.c $(HEADERS)
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# --- Cleanup ---
-# Removes generated binaries and object files to keep the repository clean.
-# Invoke with 'make clean'.
-clean:
-	rm -f $(OBJS) $(TARGET)
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
-# --- Phony Targets ---
-# Tells make that 'all' and 'clean' are not actual files, preventing conflicts.
+# --- Cleanup ---
+clean:
+	rm -rf $(BUILD_DIR) $(TARGET)
+
 .PHONY: all clean
