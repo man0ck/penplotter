@@ -2,48 +2,67 @@
 #define PENPLOTTER_UI_H
 
 #include "color.h"
+#include "leveling.h"
 
 /**
  * @file ui.h
- * @brief Command-line argument parsing, operator prompts, color summary, and ETA display.
+ * @brief Command-line parsing, interactive keyboard jogging, beginner-friendly prompts, and ETA UI.
  */
 
 /**
- * @brief Validated command-line parameters for a plotting session.
+ * @brief Validated command-line parameters for a plotting or dry-run session.
  */
 typedef struct {
     const char *serial_port;
     const char *image_filename;
     float z_offset;
     color_mode_t color_mode;
+    int dry_run;
+    const char *preview_path;
+    int skip_leveling;
 } cli_args_t;
+
+/**
+ * @brief Normalized keyboard actions for interactive Z-axis paper leveling.
+ */
+typedef enum {
+    JOG_KEY_NONE = 0,
+    JOG_KEY_UP,
+    JOG_KEY_DOWN,
+    JOG_KEY_STEP_COARSE,
+    JOG_KEY_STEP_MEDIUM,
+    JOG_KEY_STEP_FINE,
+    JOG_KEY_STEP_ULTRAFINE,
+    JOG_KEY_CONFIRM,
+    JOG_KEY_ABORT
+} jog_key_t;
 
 /**
  * @brief Tracks empirical plotting timing across multiple passes while excluding manual pauses.
  */
 typedef struct {
-    int active_pass_index;      /**< 1-based index of the current active color pass. */
-    int total_active_passes;    /**< Total number of non-empty color passes. */
-    pen_color_t current_pen;    /**< Pen color currently mounted. */
-    int pass_pixel_done;        /**< Grid cells traversed in the current pass. */
-    int pass_pixel_total;       /**< Total grid cells in the target resolution. */
-    int pass_dots_done;         /**< Physical dots plotted in the current pass. */
-    int pass_dots_total;        /**< Total physical dots scheduled in the current pass. */
-    int completed_dots;         /**< Dots completed in earlier passes. */
-    int job_total_dots;         /**< Total physical dots across all passes. */
-    double completed_seconds;   /**< Active plotting seconds accumulated in earlier passes. */
-    double current_pass_elapsed;/**< Active plotting seconds elapsed in the current pass. */
+    int active_pass_index;       /**< 1-based index of the current active color pass. */
+    int total_active_passes;     /**< Total number of non-empty color passes. */
+    pen_color_t current_pen;     /**< Pen color currently mounted. */
+    int pass_pixel_done;         /**< Grid cells traversed in the current pass. */
+    int pass_pixel_total;        /**< Total grid cells in the target resolution. */
+    int pass_dots_done;          /**< Physical dots plotted in the current pass. */
+    int pass_dots_total;         /**< Total physical dots scheduled in the current pass. */
+    int completed_dots;          /**< Dots completed in earlier passes. */
+    int job_total_dots;          /**< Total physical dots across all passes. */
+    double completed_seconds;    /**< Active plotting seconds accumulated in earlier passes. */
+    double current_pass_elapsed; /**< Active plotting seconds elapsed in the current pass. */
 } progress_state_t;
 
 /**
- * @brief Prints program usage instructions, color modes, and examples to stdout.
+ * @brief Prints program usage instructions, flags, color modes, and examples to stdout.
  *
  * @param prog_name Executable name (argv[0]).
  */
 void ui_print_usage(const char *prog_name);
 
 /**
- * @brief Parses and validates command-line arguments including Z-offset safety clamping.
+ * @brief Parses and validates command-line flags and positional arguments.
  *
  * @param argc     Argument count from main().
  * @param argv     Argument vector from main().
@@ -60,12 +79,32 @@ int ui_parse_args(int argc, char *argv[], cli_args_t *out_args);
 void ui_print_color_plan(const color_plan_t *plan);
 
 /**
+ * @brief Prints physical size, dot counts, estimated duration, and preview path for dry-run mode.
+ *
+ * @param plan         Pointer to the computed color separation plan.
+ * @param preview_path Path where the preview image was saved (may be NULL).
+ */
+void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path);
+
+/**
  * @brief Blocks terminal execution until the operator presses [ENTER].
  */
 void ui_wait_for_enter(void);
 
 /**
- * @brief Prompts the operator to insert and calibrate a pen at the virtual zero plane.
+ * @brief Reads one interactive leveling keypress (supporting raw arrow keys on TTYs).
+ *
+ * @return jog_key_t Normalized keyboard command.
+ */
+jog_key_t ui_read_jog_key(void);
+
+/**
+ * @brief Displays Step 1 pre-flight safety checklist before homing the printer.
+ */
+void ui_prompt_preflight_check(void);
+
+/**
+ * @brief Displays clear step-by-step instructions to insert and clamp a pen at Z=10.0 mm.
  *
  * @param pen               Pen color to insert.
  * @param active_pass_index 1-based active pass number.
@@ -74,7 +113,46 @@ void ui_wait_for_enter(void);
 void ui_prompt_pen_insert(pen_color_t pen, int active_pass_index, int active_passes);
 
 /**
- * @brief Prompts the operator to remove the finished pen before re-homing for the next color.
+ * @brief Prints plain-language instructions and keyboard controls for Z leveling.
+ *
+ * @param is_full_5point 1 for full 5-point bed calibration, 0 for 1-point center touch-off.
+ * @param pen            Currently mounted pen color.
+ */
+void ui_print_leveling_intro(int is_full_5point, pen_color_t pen);
+
+/**
+ * @brief Announces arrival at an individual calibration point (corner or center).
+ *
+ * @param point_index  1-based point index.
+ * @param total_points Total number of probe points (5 or 1).
+ * @param label        Human-readable location label (e.g., "FRONT-LEFT CORNER").
+ * @param phys_x       Physical X coordinate (mm).
+ * @param phys_y       Physical Y coordinate (mm).
+ */
+void ui_print_leveling_point_header(int point_index,
+                                    int total_points,
+                                    const char *label,
+                                    float phys_x,
+                                    float phys_y);
+
+/**
+ * @brief Renders the live single-line Z-height and step-size status bar during jogging.
+ *
+ * @param current_z Current Z coordinate in millimeters.
+ * @param step_mm   Currently selected step increment in millimeters.
+ * @param hit_limit Non-zero if a safety Z limit prevented further movement.
+ */
+void ui_print_leveling_status(float current_z, float step_mm, int hit_limit);
+
+/**
+ * @brief Prints the calibrated 5-point surface heights and total bed unevenness.
+ *
+ * @param mesh Pointer to the populated bed mesh structure.
+ */
+void ui_print_leveling_summary(const bed_mesh_t *mesh);
+
+/**
+ * @brief Displays clear instructions to remove the finished pen before G28 re-homing.
  *
  * @param finished_pen Pen color that just finished plotting.
  * @param next_pen     Pen color scheduled next.
@@ -87,5 +165,13 @@ void ui_prompt_pen_removal(pen_color_t finished_pen, pen_color_t next_pen);
  * @param state Pointer to the current pass/job progress snapshot.
  */
 void ui_print_progress(const progress_state_t *state);
+
+/**
+ * @brief Displays the final completion banner and paper removal instructions.
+ *
+ * @param total_dots      Total physical dots plotted across all passes.
+ * @param elapsed_seconds Total active plotting time in seconds.
+ */
+void ui_print_job_complete(int total_dots, double elapsed_seconds);
 
 #endif // PENPLOTTER_UI_H

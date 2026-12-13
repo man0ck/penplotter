@@ -16,17 +16,17 @@
   </table>
 </p>
 
-# CNC Pen Plotter Controller (v2.0)
+# CNC Pen Plotter Controller (v2.1)
 
 A lightweight, modular, POSIX-compliant C application that converts images into pointillism G-code and streams it directly to a 3D printer (e.g., Creality Ender 3) via USB serial communication. It repurposes a standard FDM 3D printer into a high-precision single- or multi-color 2D pen plotter.
 
 ## Key Features
-* **Multi-Color Channel Separation:** Supports monochrome (`mono`) as well as multi-pass color plotting (`rgb`, `rgbk`, `cmyk`). Uses chroma/luminance analysis and deterministic 4x4 Bayer pointillist mixing so at most one pen touches any coordinate—preventing paper over-saturation and nib contamination.
-* **Hardware-Safe Multi-Pass Pen Swaps:** Automatically orders passes from lightest to darkest ink, skips empty color channels (`0` dots), and re-homes axes (`G28`) between pen changes to eliminate accumulated Z-leadscrew backlash or accidental belt shifts during manual handling.
-* **Direct Serial Streaming:** Streams G-code directly to Marlin firmware over 115200 baud UART with synchronous `ok` flow control and full TX/RX logging.
-* **Boustrophedon Toolpath:** Minimizes travel overhead via row-by-row zigzag pathing (left-to-right, then right-to-left).
-* **Pause-Isolated Multi-Pass ETA:** Pre-scans all color layers up front and excludes manual calibration/pen-change pauses from runtime timing for accurate per-layer and total ETAs.
-* **Virtual Zero Plane:** Abstracts physical nozzle height (`Z=10.0 mm`) so pens are calibrated directly against the paper surface while drawing pressure is tuned via `<z_offset>`.
+* **Preview Image & Printer-Free Dry-Run (`--dry-run` / `--preview`):** Simulate the exact pointillism dot matrix and color separation into a crisp PNG or BMP preview image—plus physical size, dot count, and time estimate—without connecting a printer.
+* **5-Point Interactive Paper Leveling:** Interactively calibrate the 4 image corners plus the center via keyboard (`0.50`, `0.10`, `0.05`, and `0.02 mm` precision steps). Builds a 4-triangle piecewise-linear surface mesh that dynamically compensates bed tilt and paper sag for every single dot. On Pass 2+, only a quick 1-point center touch-off is needed to match the new pen length while keeping the saved bed shape.
+* **Optimized `1.0 mm` Z-Lift (Hub):** Reduced inter-dot Z retraction from `1.5 mm` to `1.0 mm`—safely enabled by dynamic surface leveling—for faster print times and reduced Z-axis leadscrew wear.
+* **Beginner-Friendly Step-by-Step Guidance:** Clear numbered terminal checklists walk first-time users through pre-flight checks, clamping the pen, interactive leveling, and multi-color pen swaps.
+* **Multi-Color Channel Separation:** Supports `mono`, `rgb`, `rgbk`, and `cmyk` with 4x4 Bayer pointillist color mixing and lightest-to-darkest pass ordering so at most one pen touches each coordinate.
+* **Direct Serial Streaming & Boustrophedon Pathing:** Streams G-code over 115200 baud UART with synchronous `ok` flow control, TX/RX logging, and zigzag row traversal.
 
 ---
 
@@ -34,29 +34,33 @@ A lightweight, modular, POSIX-compliant C application that converts images into 
 
 ```text
 ├── include/
-│   ├── config.h      # Bed geometry, Z safety planes, feedrates, and thresholds
+│   ├── config.h      # Bed geometry, Z safety planes, leveling steps, and preview settings
 │   ├── serial.h      # POSIX UART connection & G-code TX/RX interface
 │   ├── image.h       # Image loading, bed aspect-ratio scaling, RGBA block sampling
 │   ├── color.h       # Channel analysis (MONO/RGB/RGBK/CMYK) & multi-pass planning
-│   ├── plotter.h     # CNC homing, pen-swap calibration, and Boustrophedon execution
-│   ├── ui.h          # CLI argument parsing, operator prompts, and live ETA display
+│   ├── preview.h     # Pointillism PNG / BMP preview renderer (zero external encoder deps)
+│   ├── leveling.h    # 5-point piecewise-linear paper surface mesh & Z interpolation
+│   ├── plotter.h     # CNC homing, interactive leveling, pen swaps, and plotting loop
+│   ├── ui.h          # CLI flag parsing, raw keyboard jogging, onboarding prompts & ETA
 │   └── stb_image.h   # Single-header image decoder library
 ├── src/
-│   ├── main.c        # Application lifecycle & orchestration
+│   ├── main.c        # Application lifecycle, dry-run/preview orchestration & plotting
 │   ├── serial.c      # UART termios configuration and synchronous command streaming
 │   ├── image.c       # Downsampling and alpha-over-white compositing
 │   ├── color.c       # Chromatic separation and 4x4 Bayer pointillist assignment
-│   ├── plotter.c     # Hardware motion sequences and per-color plotting loops
-│   └── ui.c          # Terminal UI and input validation
+│   ├── preview.c     # Anti-aliased dot rendering and spec-compliant PNG / BMP writer
+│   ├── leveling.c    # 4-triangle corner/center interpolation and pen reference tracking
+│   ├── plotter.c     # Hardware motion, 5-point keyboard probe, and dynamic Z plotting
+│   └── ui.c          # Terminal UI, raw TTY key handling, and step-by-step guidance
 └── Makefile          # Out-of-source build into build/ producing ./plotter
 ```
 
 ---
 
 ## Requirements
-* **Hardware:** 3D Printer running Marlin firmware (or compatible), a custom pen mount, and a USB connection to the host.
+* **Hardware:** 3D Printer running Marlin firmware (or compatible), a custom pen mount, and a USB connection to the host. *(Not required for `--dry-run` / `--preview` mode.)*
 * **Software:** A POSIX-compliant OS (Linux, macOS), GCC, and `make`.
-* **Dependencies:** Bundled `include/stb_image.h` (public domain image loader).
+* **Dependencies:** Bundled `include/stb_image.h` (public domain image loader); preview PNG/BMP export is implemented directly in pure C with no extra libraries.
 
 ## Compilation
 
@@ -71,54 +75,52 @@ This compiles all modules in `src/` with `-O3` optimizations into `build/` and l
 
 ## Usage & Command Line Arguments
 
+### Live Plotting
 ```bash
-./plotter <serial_port> <image_file> <z_offset> [color_mode]
+./plotter <serial_port> <image_file> <z_offset> [color_mode] [--preview <file>] [--no-leveling]
 ```
 
-### 1. `<serial_port>`
-The path to your printer's USB serial interface.
-* **Linux:** Usually `/dev/ttyUSB0` or `/dev/ttyACM0`. *(Note: Ensure your user is in the `dialout` group: `sudo usermod -aG dialout $USER`)*.
-* **macOS:** Usually `/dev/cu.usbserial-...` or `/dev/cu.usbmodem...`.
+### Dry-Run & Preview (No Printer Required)
+```bash
+./plotter --dry-run <image_file> [color_mode] [--preview <output.png|output.bmp>]
+```
 
-### 2. `<image_file>`
-The path to the image you want to plot (e.g., `design.png`, `logo.jpg`). Images exceeding the usable print area (`173 x 195 mm`) are automatically scaled down while preserving aspect ratio. Transparent PNG regions are composited onto white paper.
-
-### 3. `<z_offset>`
-The relative vertical offset from the calibrated paper surface in millimeters:
-* **`0.0`**: The pen lightly touches the paper without extra pressure.
-* **Negative values (e.g., `-0.1`, `-0.2`)**: Presses the pen deeper into the paper to compensate for slight bed unevenness or increase dot weight.
-* **Positive values (e.g., `0.1`)**: Lifts the pen slightly above the zero plane for delicate fineliners.
-* *Safety Limit:* Strictly clamped between `-2.0` and `2.0` mm to protect rigid toolheads.
-
-### 4. `[color_mode]` *(optional, default: `mono`)*
-Selects how image channels are analyzed and separated into pen passes:
-* **`mono`**: Single-pass grayscale threshold using a **BLACK** pen (classic behavior).
-* **`rgb`**: 3-pass additive primary separation (**RED** → **GREEN** → **BLUE**).
-* **`rgbk`**: 4-pass separation (**RED** → **GREEN** → **BLUE** → **BLACK**) adding a dedicated black pass for crisp outlines, dark shadows, and neutral tones.
-* **`cmyk`**: 4-pass subtractive separation (**YELLOW** → **MAGENTA** → **CYAN** → **BLACK**) with under-color removal for standard process-color pens.
+### Arguments & Options
+1. **`<serial_port>`**: Path to your printer's USB serial interface (e.g., `/dev/ttyUSB0` or `/dev/ttyACM0` on Linux; `/dev/cu.usbserial-...` on macOS). *(Ensure your Linux user is in the `dialout` group: `sudo usermod -aG dialout $USER`).*
+2. **`<image_file>`**: Input image path (`PNG`, `JPG`, `BMP`, etc.). Scaled automatically to fit within `173 x 195 mm` while preserving aspect ratio; transparent areas are composited onto white paper.
+3. **`<z_offset>`**: Fine pressure adjustment relative to the calibrated paper surface (`-2.0` to `+2.0 mm`):
+   * `0.0`: Light kiss at the calibrated paper plane.
+   * `-0.1` / `-0.2`: Slightly firmer dot pressure (recommended for crisp dots).
+   * `+0.1`: Slightly lighter touch for soft felt tips.
+4. **`[color_mode]`** *(optional, default `mono`)*: `mono`, `rgb` (`RED → GREEN → BLUE`), `rgbk` (`RED → GREEN → BLUE → BLACK`), or `cmyk` (`YELLOW → MAGENTA → CYAN → BLACK`).
+5. **`--dry-run`**: Analyzes the image, prints physical dimensions, dot counts, and estimated plot duration, and exports a preview image (default: `preview.png`) without opening any serial port.
+6. **`--preview <file.png|file.bmp>`**: Saves a simulated pointillism preview image showing every dot in its assigned pen color (works both standalone and alongside a live plot).
+7. **`--no-leveling`**: Skips the interactive 5-point paper leveling sequence and plots at the flat `VIRTUAL_ZERO_PLANE_Z` (`10.0 mm`).
 
 **Example executions:**
 ```bash
-# Classic single-color black & white plot (defaults to mono)
-./plotter /dev/ttyUSB0 my_artwork.png -0.15
+# Preview a 4-color RGBK job without connecting the printer
+./plotter --dry-run illustration.png rgbk --preview preview_rgbk.png
 
-# 4-color RGB + Black plot
-./plotter /dev/ttyUSB0 color_illustration.png -0.10 rgbk
+# Live monochrome plot with interactive 5-point paper leveling
+./plotter /dev/ttyUSB0 my_artwork.png -0.10
 
-# 4-color subtractive CMYK plot
-./plotter /dev/ttyUSB0 poster.png -0.10 cmyk
+# Live 4-color CMYK plot + save preview image beforehand
+./plotter /dev/ttyUSB0 poster.png -0.10 cmyk --preview poster_check.png
 ```
 
 ---
 
-## Startup & Multi-Color Workflow (Step-by-Step)
+## Step-by-Step Interactive Workflow
 
-1. **Pre-Scan & Channel Summary:** Before touching hardware, the program scales the image, classifies every grid cell, and prints the exact dot count for each color pass. Empty channels (`0` dots) are automatically marked to be skipped.
-2. **Connection & Homing:** Opens the serial port, sends `G28` to home X, Y, and Z, and disables the Marlin stepper idle timeout (`M84 S0`) so motors hold position during calibration. *(Ensure no pen is clamped before initial homing).*
-3. **Safe Travel & Zero-Plane Positioning:** Lifts to `Z=25.0 mm` to clear bed clips, moves to `(X=45.0, Y=35.0)`, lowers to the Virtual Zero Plane (`Z=10.0 mm`), and waits for physical motion completion (`M400`).
-4. **Pen Calibration (`>>> ACTION REQUIRED <<<`):** Insert the requested pen color so the tip lightly touches the paper, tighten the mount screws, and press `[ENTER]`.
-5. **Pass Execution:** The pen retracts by `1.5 mm`, plots all dots for the active color channel along a Boustrophedon path, and displays live pass and total ETAs.
-6. **Multi-Color Tool Change *(when multiple channels are active)*:**
-   * The carriage lifts to `Z=25.0 mm` at `(X=45.0, Y=35.0)` and prompts you to **remove the finished pen** first.
-   * Once confirmed with `[ENTER]`, the printer runs `G28` again to zero out any Z-leadscrew backlash or hand nudges on the belts, returns to `Z=10.0 mm`, and prompts you to insert the next pen color.
-7. **Completion:** After the final active pass finishes, the head lifts to `Z=25.0 mm`, pushes the print bed forward (`Y=190.0 mm`) for easy paper removal, drains the motion buffer (`M400`), and closes the serial connection.
+1. **Pre-Scan & Optional Preview:** Scales the image, builds the color dot matrix, prints the dot count per channel, and writes the preview image if requested.
+2. **Step 1 — Pre-Flight Safety Check:** Confirms the paper is taped flat and **no pen is inserted yet** before the printer homes.
+3. **Connection & Homing (`G28`):** Opens UART, homes X/Y/Z, disables stepper idle timeout (`M84 S0`), moves to `(X=45.0, Y=35.0)`, and lowers to `Z=10.0 mm`.
+4. **Step 2 — Insert & Clamp Pen:** Guides you through loosening the holder screws, sliding the requested pen color down until it lightly touches the paper, and tightening the screws.
+5. **Step 3 — 5-Point Precision Paper Leveling:** Moves across the 4 image corners (**Front-Left**, **Front-Right**, **Back-Right**, **Back-Left**) and the **Image Center**. At each point, use the keyboard to dial in exact paper contact:
+   * `W` / `Up Arrow` = Move UP | `S` / `Down Arrow` = Move DOWN
+   * `1` = `0.50 mm` | `2` = `0.10 mm` | `3` = `0.05 mm` | `4` = `0.02 mm`
+   * `ENTER` / `SPACE` = Save point & continue | `Q` = Safe abort (`Z=25.0 mm`)
+6. **Dynamic Z Plotting (`1.0 mm` Lift):** Executes the Boustrophedon dot path while dynamically interpolating the local paper height across the 4-triangle mesh and retracting `1.0 mm` above the local surface between dots.
+7. **Multi-Color Pen Swaps *(when multiple passes are active)*:** Lifts to `Z=25.0 mm`, prompts removal of the finished pen, re-homes `G28`, guides clamping of the next pen, and runs a quick **1-point center touch-off** to match the new pen length while preserving the 5-point bed geometry.
+8. **Completion:** Lifts to `Z=25.0 mm`, pushes the bed forward (`Y=190.0 mm`) for easy paper removal, drains the motion buffer (`M400`), and closes the serial connection.

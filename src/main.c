@@ -2,6 +2,7 @@
 #include "config.h"
 #include "image.h"
 #include "plotter.h"
+#include "preview.h"
 #include "serial.h"
 #include "ui.h"
 
@@ -9,7 +10,7 @@
 
 /**
  * @file main.c
- * @brief Application entry point coordinating CLI parsing, image/color analysis, UART setup, and plotting.
+ * @brief Application entry point coordinating CLI parsing, preview export, UART setup, and plotting.
  */
 
 int main(int argc, char *argv[]) {
@@ -42,6 +43,23 @@ int main(int argc, char *argv[]) {
 
     ui_print_color_plan(&plan);
 
+    if (args.preview_path != NULL) {
+        if (preview_save_image(&plan, args.preview_path) != 0) {
+            fprintf(stderr, "Error: Could not write preview image to '%s'.\n", args.preview_path);
+            color_free_plan(&plan);
+            return 1;
+        }
+        if (!args.dry_run) {
+            printf("Preview image saved to '%s'.\n", args.preview_path);
+        }
+    }
+
+    if (args.dry_run) {
+        ui_print_dry_run_summary(&plan, args.preview_path);
+        color_free_plan(&plan);
+        return 0;
+    }
+
     if (plan.total_dots == 0) {
         printf("Nothing to plot: image contains 0 printable dots in %s mode. Exiting.\n",
                color_mode_name(args.color_mode));
@@ -55,7 +73,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    int status = plotter_run_job(&conn, &plan, args.z_offset);
+    int status = plotter_run_job(&conn, &plan, args.z_offset, args.skip_leveling);
 
     serial_close(&conn);
     color_free_plan(&plan);

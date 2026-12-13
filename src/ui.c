@@ -4,22 +4,57 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
+#include <unistd.h>
 
 void ui_print_usage(const char *prog_name) {
-    printf("Usage:   %s <serial_port> <image_file> <z_offset> [color_mode]\n\n", prog_name);
+    printf("========================================================================\n");
+    printf("  CNC PEN PLOTTER CONTROLLER (v2.1)\n");
+    printf("========================================================================\n\n");
+    printf("Live Plot Usage:\n");
+    printf("  %s <serial_port> <image_file> <z_offset> [color_mode] [options]\n\n", prog_name);
+    printf("Dry-Run / Preview Usage (no printer required):\n");
+    printf("  %s --dry-run <image_file> [color_mode] [--preview <output.png|bmp>]\n\n", prog_name);
     printf("Arguments:\n");
-    printf("  <serial_port>   Serial device path (e.g., /dev/ttyUSB0, /dev/ttyACM0)\n");
-    printf("  <image_file>    Input image path (PNG, JPG, BMP, etc.)\n");
-    printf("  <z_offset>      Drawing pressure offset in mm (-%.1f to +%.1f, 0.0 = paper surface)\n",
+    printf("  <serial_port>   USB serial port (e.g., /dev/ttyUSB0 or /dev/ttyACM0)\n");
+    printf("  <image_file>    Input image (PNG, JPG, BMP, etc.)\n");
+    printf("  <z_offset>      Fine drawing pressure offset in mm (-%.1f to +%.1f)\n",
            MAX_Z_OFFSET, MAX_Z_OFFSET);
-    printf("  [color_mode]    Optional color separation mode (default: mono):\n");
-    printf("                    mono  - Single-pass grayscale threshold (BLACK)\n");
-    printf("                    rgb   - 3-pass RGB separation (RED, GREEN, BLUE)\n");
-    printf("                    rgbk  - 4-pass RGB + Black separation (RED, GREEN, BLUE, BLACK)\n");
-    printf("                    cmyk  - 4-pass subtractive separation (YELLOW, MAGENTA, CYAN, BLACK)\n\n");
+    printf("                    0.0  = light touch at calibrated paper surface\n");
+    printf("                   -0.1  = slightly firmer dot pressure (recommended)\n");
+    printf("                   +0.1  = slightly lighter touch for soft felt tips\n");
+    printf("  [color_mode]    Optional color mode (default: mono):\n");
+    printf("                    mono  - Single-pass black & white\n");
+    printf("                    rgb   - 3 passes (RED -> GREEN -> BLUE)\n");
+    printf("                    rgbk  - 4 passes (RED -> GREEN -> BLUE -> BLACK)\n");
+    printf("                    cmyk  - 4 passes (YELLOW -> MAGENTA -> CYAN -> BLACK)\n\n");
+    printf("Options:\n");
+    printf("  --dry-run                Analyze image, print ETA, and save preview without printer\n");
+    printf("  --preview <file.png|bmp> Save simulated pointillism preview image (default: %s)\n",
+           DEFAULT_PREVIEW_PATH);
+    printf("  --no-leveling            Skip interactive 5-point paper leveling (flat Z=%.1f mm)\n",
+           VIRTUAL_ZERO_PLANE_Z);
+    printf("  -h, --help               Show this help message\n\n");
     printf("Examples:\n");
-    printf("  %s /dev/ttyUSB0 artwork.png -0.15\n", prog_name);
-    printf("  %s /dev/ttyUSB0 colorful.png -0.10 rgbk\n", prog_name);
+    printf("  %s --dry-run artwork.png rgbk --preview check.png\n", prog_name);
+    printf("  %s /dev/ttyUSB0 artwork.png -0.10\n", prog_name);
+    printf("  %s /dev/ttyUSB0 artwork.png -0.10 rgbk --preview check.png\n", prog_name);
+}
+
+static int parse_z_offset_arg(const char *str, float *out_z) {
+    char *endptr = NULL;
+    float val = strtof(str, &endptr);
+    if (endptr == str || *endptr != '\0') {
+        printf("Error: The Z-offset '%s' is not a valid floating-point number.\n", str);
+        return -1;
+    }
+    if (val < -MAX_Z_OFFSET || val > MAX_Z_OFFSET) {
+        printf("Safety violation: Z-offset (%.2f) must be between -%.1f and %.1f mm.\n",
+               val, MAX_Z_OFFSET, MAX_Z_OFFSET);
+        return -1;
+    }
+    *out_z = val;
+    return 0;
 }
 
 int ui_parse_args(int argc, char *argv[], cli_args_t *out_args) {
@@ -27,42 +62,89 @@ int ui_parse_args(int argc, char *argv[], cli_args_t *out_args) {
         return -1;
     }
 
-    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        ui_print_usage(argv[0]);
-        return 1;
-    }
+    memset(out_args, 0, sizeof(*out_args));
+    out_args->color_mode = COLOR_MODE_MONO;
 
-    if (argc != 4 && argc != 5) {
-        ui_print_usage(argv[0]);
-        return -1;
-    }
+    const char *pos[4] = {NULL, NULL, NULL, NULL};
+    int pos_count = 0;
 
-    char *endptr = NULL;
-    float z_offset = strtof(argv[3], &endptr);
-
-    if (endptr == argv[3] || *endptr != '\0') {
-        printf("Error: The Z-offset '%s' is not a valid floating-point number.\n", argv[3]);
-        return -1;
-    }
-
-    if (z_offset < -MAX_Z_OFFSET || z_offset > MAX_Z_OFFSET) {
-        printf("Safety violation: Z-offset (%.2f) must be between -%.1f and %.1f mm.\n",
-               z_offset, MAX_Z_OFFSET, MAX_Z_OFFSET);
-        return -1;
-    }
-
-    color_mode_t mode = COLOR_MODE_MONO;
-    if (argc == 5) {
-        if (color_parse_mode(argv[4], &mode) != 0) {
-            printf("Error: Unknown color mode '%s'. Supported modes: mono, rgb, rgbk, cmyk.\n", argv[4]);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            ui_print_usage(argv[0]);
+            return 1;
+        } else if (strcmp(argv[i], "--dry-run") == 0) {
+            out_args->dry_run = 1;
+        } else if (strcmp(argv[i], "--no-leveling") == 0) {
+            out_args->skip_leveling = 1;
+        } else if (strcmp(argv[i], "--preview") == 0) {
+            if (i + 1 >= argc) {
+                printf("Error: --preview requires an output file path (e.g., preview.png).\n");
+                return -1;
+            }
+            out_args->preview_path = argv[++i];
+        } else if (argv[i][0] == '-' && (argv[i][1] < '0' || argv[i][1] > '9') && argv[i][1] != '.') {
+            printf("Error: Unknown option '%s'. Run '%s --help' for usage.\n", argv[i], argv[0]);
             return -1;
+        } else {
+            if (pos_count >= 4) {
+                printf("Error: Too many positional arguments.\n");
+                ui_print_usage(argv[0]);
+                return -1;
+            }
+            pos[pos_count++] = argv[i];
         }
     }
 
-    out_args->serial_port = argv[1];
-    out_args->image_filename = argv[2];
-    out_args->z_offset = z_offset;
-    out_args->color_mode = mode;
+    if (out_args->preview_path != NULL && pos_count <= 2) {
+        out_args->dry_run = 1;
+    }
+
+    if (out_args->dry_run) {
+        if (out_args->preview_path == NULL) {
+            out_args->preview_path = DEFAULT_PREVIEW_PATH;
+        }
+        if (pos_count == 1) {
+            out_args->image_filename = pos[0];
+            return 0;
+        } else if (pos_count == 2) {
+            out_args->image_filename = pos[0];
+            if (color_parse_mode(pos[1], &out_args->color_mode) != 0) {
+                printf("Error: Unknown color mode '%s'. Supported modes: mono, rgb, rgbk, cmyk.\n", pos[1]);
+                return -1;
+            }
+            return 0;
+        } else if (pos_count == 3 || pos_count == 4) {
+            out_args->serial_port = pos[0];
+            out_args->image_filename = pos[1];
+            if (parse_z_offset_arg(pos[2], &out_args->z_offset) != 0) {
+                return -1;
+            }
+            if (pos_count == 4 && color_parse_mode(pos[3], &out_args->color_mode) != 0) {
+                printf("Error: Unknown color mode '%s'. Supported modes: mono, rgb, rgbk, cmyk.\n", pos[3]);
+                return -1;
+            }
+            return 0;
+        }
+
+        ui_print_usage(argv[0]);
+        return -1;
+    }
+
+    if (pos_count != 3 && pos_count != 4) {
+        ui_print_usage(argv[0]);
+        return -1;
+    }
+
+    out_args->serial_port = pos[0];
+    out_args->image_filename = pos[1];
+    if (parse_z_offset_arg(pos[2], &out_args->z_offset) != 0) {
+        return -1;
+    }
+    if (pos_count == 4 && color_parse_mode(pos[3], &out_args->color_mode) != 0) {
+        printf("Error: Unknown color mode '%s'. Supported modes: mono, rgb, rgbk, cmyk.\n", pos[3]);
+        return -1;
+    }
+
     return 0;
 }
 
@@ -82,34 +164,242 @@ void ui_print_color_plan(const color_plan_t *plan) {
            plan->total_dots, plan->active_passes);
 }
 
+void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path) {
+    if (plan == NULL) {
+        return;
+    }
+
+    float width_mm = (float)plan->dim.target_width * DOT_PITCH_MM;
+    float height_mm = (float)plan->dim.target_height * DOT_PITCH_MM;
+
+    // Approximate per-dot cycle: Z plunge/retract + dwell + short XY travel
+    double lift_roundtrip_sec = (2.0 * (double)TOOL_LIFT_HEIGHT) / ((double)FEEDRATE_Z_PLOT / 60.0);
+    double dwell_sec = (double)DOT_DWELL_MS / 1000.0;
+    double est_sec_per_dot = lift_roundtrip_sec + dwell_sec + 0.15;
+    int est_total_sec = (int)((double)plan->total_dots * est_sec_per_dot);
+
+    printf("\n========================================================================\n");
+    printf("  DRY-RUN SUMMARY (No Printer Connected)\n");
+    printf("========================================================================\n");
+    printf("  Physical Print Area : %.1f x %.1f mm (%d x %d dots at %.1f mm pitch)\n",
+           width_mm, height_mm, plan->dim.target_width, plan->dim.target_height, DOT_PITCH_MM);
+    printf("  Active Color Passes : %d\n", plan->active_passes);
+    printf("  Total Plotted Dots  : %d\n", plan->total_dots);
+    printf("  Estimated Plot Time : ~%02d:%02d min (excluding manual pen swaps)\n",
+           est_total_sec / 60, est_total_sec % 60);
+    if (preview_path != NULL) {
+        printf("  Preview Image Saved : %s\n", preview_path);
+    }
+    printf("========================================================================\n");
+}
+
 void ui_wait_for_enter(void) {
     int ch = 0;
     while ((ch = getchar()) != '\n' && ch != EOF) {
     }
 }
 
-void ui_prompt_pen_insert(pen_color_t pen, int active_pass_index, int active_passes) {
-    const char *pen_name = color_pen_name(pen);
+static jog_key_t map_char_to_jog_key(int ch) {
+    switch (ch) {
+        case 'w':
+        case 'W':
+        case '+':
+        case '=':
+            return JOG_KEY_UP;
+        case 's':
+        case 'S':
+        case '-':
+            return JOG_KEY_DOWN;
+        case '1':
+            return JOG_KEY_STEP_COARSE;
+        case '2':
+            return JOG_KEY_STEP_MEDIUM;
+        case '3':
+            return JOG_KEY_STEP_FINE;
+        case '4':
+            return JOG_KEY_STEP_ULTRAFINE;
+        case '\n':
+        case '\r':
+        case ' ':
+        case 'c':
+        case 'C':
+            return JOG_KEY_CONFIRM;
+        case 'q':
+        case 'Q':
+        case EOF:
+            return JOG_KEY_ABORT;
+        default:
+            return JOG_KEY_NONE;
+    }
+}
 
-    printf("\n>>> ACTION REQUIRED [Pass %d/%d - %s PEN] <<<\n",
-           active_pass_index, active_passes, pen_name);
-    printf("The printer is now exactly at the ZERO plane (Z=%.2f mm, Offset 0.0).\n",
-           VIRTUAL_ZERO_PLANE_Z);
-    printf("Please insert the [%s] pen so that the tip lightly touches the paper,\n", pen_name);
-    printf("tighten the mount screws, and press [ENTER] to start plotting...\n");
+jog_key_t ui_read_jog_key(void) {
+    if (!isatty(STDIN_FILENO)) {
+        int ch = getchar();
+        if (ch == '\033') {
+            int c1 = getchar();
+            int c2 = getchar();
+            if (c1 == '[' && c2 == 'A') {
+                return JOG_KEY_UP;
+            }
+            if (c1 == '[' && c2 == 'B') {
+                return JOG_KEY_DOWN;
+            }
+            return JOG_KEY_NONE;
+        }
+        return map_char_to_jog_key(ch);
+    }
+
+    struct termios old_tty;
+    if (tcgetattr(STDIN_FILENO, &old_tty) != 0) {
+        return map_char_to_jog_key(getchar());
+    }
+
+    struct termios raw_tty = old_tty;
+    raw_tty.c_lflag &= ~(ICANON | ECHO);
+    raw_tty.c_cc[VMIN] = 1;
+    raw_tty.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw_tty);
+
+    jog_key_t result = JOG_KEY_NONE;
+    unsigned char ch = 0;
+    ssize_t n = read(STDIN_FILENO, &ch, 1);
+
+    if (n <= 0) {
+        result = JOG_KEY_ABORT;
+    } else if (ch == '\033') {
+        unsigned char seq[2] = {0, 0};
+        if (read(STDIN_FILENO, &seq[0], 1) == 1 && read(STDIN_FILENO, &seq[1], 1) == 1) {
+            if (seq[0] == '[' && seq[1] == 'A') {
+                result = JOG_KEY_UP;
+            } else if (seq[0] == '[' && seq[1] == 'B') {
+                result = JOG_KEY_DOWN;
+            }
+        }
+    } else {
+        result = map_char_to_jog_key((int)ch);
+    }
+
+    tcsetattr(STDIN_FILENO, TCSANOW, &old_tty);
+    return result;
+}
+
+void ui_prompt_preflight_check(void) {
+    printf("\n========================================================================\n");
+    printf("  STEP 1: PRE-FLIGHT SAFETY CHECK (Before Moving the Printer)\n");
+    printf("========================================================================\n");
+    printf("  Please check these 3 points before the printer starts moving:\n");
+    printf("    1. PAPER FLAT  : Tape or clip your paper firmly onto the print bed.\n");
+    printf("    2. NO PEN YET  : Make sure NO pen is clamped in the holder right now!\n");
+    printf("                     (The printer will home first so nothing collides.)\n");
+    printf("    3. CLEAR PATH  : Keep hands, loose cables, and tall clips out of reach.\n\n");
+    printf("  >>> Press [ENTER] when ready to home the printer... ");
+    fflush(stdout);
 
     ui_wait_for_enter();
 }
 
+void ui_prompt_pen_insert(pen_color_t pen, int active_pass_index, int active_passes) {
+    const char *pen_name = color_pen_name(pen);
+
+    printf("\n========================================================================\n");
+    printf("  STEP 2: INSERT & CLAMP PEN [Pass %d/%d -> %s PEN]\n",
+           active_pass_index, active_passes, pen_name);
+    printf("========================================================================\n");
+    printf("  The print head is now parked safely above your paper at Z = %.2f mm.\n\n",
+           VIRTUAL_ZERO_PLANE_Z);
+    printf("  Follow these steps carefully:\n");
+    printf("    1. Take your [%s] pen and remove its cap.\n", pen_name);
+    printf("    2. Loosen the pen holder screws and slide the pen straight down\n");
+    printf("       until the tip GENTLY touches the paper (do not press/bend tip!).\n");
+    printf("    3. Tighten the holder screws firmly while keeping the pen vertical.\n\n");
+    printf("  >>> Press [ENTER] once the [%s] pen is clamped in place... ", pen_name);
+    fflush(stdout);
+
+    ui_wait_for_enter();
+}
+
+void ui_print_leveling_intro(int is_full_5point, pen_color_t pen) {
+    const char *pen_name = color_pen_name(pen);
+
+    printf("\n========================================================================\n");
+    if (is_full_5point) {
+        printf("  STEP 3: 5-POINT PAPER SURFACE CALIBRATION [%s PEN]\n", pen_name);
+        printf("========================================================================\n");
+        printf("  Why? 3D-printer beds and paper are never 100%% flat. Calibrating\n");
+        printf("  the 4 corners + center allows the plotter to automatically adjust\n");
+        printf("  pen height across the whole page and safely use a fast 1.0 mm lift.\n\n");
+    } else {
+        printf("  STEP 3: QUICK 1-POINT PEN HEIGHT CHECK [%s PEN]\n", pen_name);
+        printf("========================================================================\n");
+        printf("  Your 5-point bed shape is already saved! We only need to match\n");
+        printf("  the exact length of your newly inserted [%s] pen at the center.\n\n", pen_name);
+    }
+
+    printf("  How to judge height:\n");
+    printf("    - Lower the pen until the tip BARELY kisses the paper (or lightly\n");
+    printf("      touches a thin test strip placed under the tip).\n\n");
+    printf("  Keyboard Controls:\n");
+    printf("    [W] or [Up Arrow]   : Raise pen UP (away from paper)\n");
+    printf("    [S] or [Down Arrow] : Lower pen DOWN (toward paper)\n");
+    printf("    [1] [2] [3] [4]     : Step size -> 1: %.2f | 2: %.2f | 3: %.2f | 4: %.2f mm\n",
+           LEVELING_STEP_COARSE, LEVELING_STEP_MEDIUM,
+           LEVELING_STEP_FINE, LEVELING_STEP_ULTRAFINE);
+    printf("    [ENTER] or [SPACE]  : Save this point & move to the next point\n");
+    printf("    [Q]                 : Abort safely (lifts pen to Z=%.1f mm)\n", SAFE_TRAVEL_Z);
+    printf("========================================================================\n");
+}
+
+void ui_print_leveling_point_header(int point_index,
+                                    int total_points,
+                                    const char *label,
+                                    float phys_x,
+                                    float phys_y) {
+    printf("\n  [Point %d/%d] Moving to %s (X=%.1f mm, Y=%.1f mm)...\n",
+           point_index, total_points, label, phys_x, phys_y);
+}
+
+void ui_print_leveling_status(float current_z, float step_mm, int hit_limit) {
+    const char *limit_msg = hit_limit ? " [SAFETY LIMIT REACHED]" : "";
+    printf("\r    Z = %5.2f mm | Step = %.2f mm | Adjust (W/S/1-4), [ENTER]=Save%s   ",
+           current_z, step_mm, limit_msg);
+    fflush(stdout);
+}
+
+void ui_print_leveling_summary(const bed_mesh_t *mesh) {
+    if (mesh == NULL) {
+        return;
+    }
+
+    float spread = mesh->max_delta - mesh->min_delta;
+    printf("\n\n  --- PAPER LEVELING COMPLETE ---\n");
+    printf("    Front-Left  : %6.2f mm (%+.2f mm vs center)\n",
+           mesh->z_pen_ref + mesh->delta_fl, mesh->delta_fl);
+    printf("    Front-Right : %6.2f mm (%+.2f mm vs center)\n",
+           mesh->z_pen_ref + mesh->delta_fr, mesh->delta_fr);
+    printf("    Back-Right  : %6.2f mm (%+.2f mm vs center)\n",
+           mesh->z_pen_ref + mesh->delta_br, mesh->delta_br);
+    printf("    Back-Left   : %6.2f mm (%+.2f mm vs center)\n",
+           mesh->z_pen_ref + mesh->delta_bl, mesh->delta_bl);
+    printf("    Center Ref  : %6.2f mm ( 0.00 mm)\n", mesh->z_pen_ref);
+    printf("    Bed Unevenness Compensated: %.2f mm total spread.\n", spread);
+}
+
 void ui_prompt_pen_removal(pen_color_t finished_pen, pen_color_t next_pen) {
-    printf("\n\n--- TOOL CHANGE (%s -> %s) ---\n",
+    printf("\n\n========================================================================\n");
+    printf("  COLOR CHANGE: [%s] FINISHED -> NEXT [%s]\n",
            color_pen_name(finished_pen), color_pen_name(next_pen));
-    printf(">>> ACTION REQUIRED: REMOVE [%s] PEN <<<\n", color_pen_name(finished_pen));
-    printf("The carriage is parked at safe clearance height (Z=%.2f mm).\n", SAFE_TRAVEL_Z);
-    printf("Please remove the [%s] pen from the holder BEFORE homing.\n",
+    printf("========================================================================\n");
+    printf("  The print head has moved to safe clearance height (Z = %.2f mm).\n\n",
+           SAFE_TRAVEL_Z);
+    printf("  Follow these steps:\n");
+    printf("    1. Loosen the screws and REMOVE the [%s] pen (put its cap back on).\n",
            color_pen_name(finished_pen));
-    printf("Press [ENTER] once the holder is empty to re-home axes for [%s]...\n",
+    printf("    2. Leave the holder EMPTY for a moment! The printer will re-home\n");
+    printf("       before you insert the [%s] pen so colors align perfectly.\n\n",
            color_pen_name(next_pen));
+    printf("  >>> Press [ENTER] once the holder is empty... ");
+    fflush(stdout);
 
     ui_wait_for_enter();
 }
@@ -159,4 +449,17 @@ void ui_print_progress(const progress_state_t *state) {
                total_eta_sec % 60);
     }
     fflush(stdout);
+}
+
+void ui_print_job_complete(int total_dots, double elapsed_seconds) {
+    int total_sec = (elapsed_seconds > 0.0) ? (int)elapsed_seconds : 0;
+
+    printf("\n\n========================================================================\n");
+    printf("  PLOT COMPLETE! (%d dots in %02d:%02d min active plotting)\n",
+           total_dots, total_sec / 60, total_sec % 60);
+    printf("========================================================================\n");
+    printf("  The print bed moved forward (Y = %.1f mm) and the pen lifted safely.\n",
+           PARK_POSITION_Y);
+    printf("  You can now unclamp your last pen and remove your artwork.\n");
+    printf("========================================================================\n");
 }
