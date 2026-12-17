@@ -12,3 +12,9 @@ local_docs/
 
 # Ignore editor directories
 .vscode
+
+# Ignore images
+*.jpeg
+*.jpg
+*.webp
+*.png
