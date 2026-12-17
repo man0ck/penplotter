@@ -16,12 +16,13 @@
   </table>
 </p>
 
-# CNC Pen Plotter Controller (v2.1)
+# CNC Pen Plotter Controller (v2.2)
 
 A lightweight, modular, POSIX-compliant C application that converts images into pointillism G-code and streams it directly to a 3D printer (e.g., Creality Ender 3) via USB serial communication. It repurposes a standard FDM 3D printer into a high-precision single- or multi-color 2D pen plotter.
 
 ## Key Features
-* **Preview Image & Printer-Free Dry-Run (`--dry-run` / `--preview`):** Simulate the exact pointillism dot matrix and color separation into a crisp PNG or BMP preview image—plus physical size, dot count, and time estimate—without connecting a printer.
+* **Guided Interactive Mode (No Arguments Needed):** Simply run `./plotter` and follow a beginner-friendly REPL loop with plain-language explanations, auto-detected USB serial ports, an image file picker, suggested defaults, and remembered answers across repeat jobs.
+* **Preview Image & Printer-Free Dry-Run (`Preview only` / `--dry-run`):** Simulate the exact pointillism dot matrix and color separation into a crisp PNG or BMP preview image—plus physical size, dot count, and time estimate—without connecting a printer.
 * **5-Point Interactive Paper Leveling:** Interactively calibrate the 4 image corners plus the center via keyboard (`0.50`, `0.10`, `0.05`, and `0.02 mm` precision steps). Builds a 4-triangle piecewise-linear surface mesh that dynamically compensates bed tilt and paper sag for every single dot. On Pass 2+, only a quick 1-point center touch-off is needed to match the new pen length while keeping the saved bed shape.
 * **Optimized `1.0 mm` Z-Lift (Hub):** Reduced inter-dot Z retraction from `1.5 mm` to `1.0 mm`—safely enabled by dynamic surface leveling—for faster print times and reduced Z-axis leadscrew wear.
 * **Beginner-Friendly Step-by-Step Guidance:** Clear numbered terminal checklists walk first-time users through pre-flight checks, clamping the pen, interactive leveling, and multi-color pen swaps.
@@ -42,23 +43,25 @@ A lightweight, modular, POSIX-compliant C application that converts images into 
 │   ├── leveling.h    # 5-point piecewise-linear paper surface mesh & Z interpolation
 │   ├── plotter.h     # CNC homing, interactive leveling, pen swaps, and plotting loop
 │   ├── ui.h          # CLI flag parsing, raw keyboard jogging, onboarding prompts & ETA
+│   ├── wizard.h      # Guided interactive REPL session state & prompt interface
 │   └── stb_image.h   # Single-header image decoder library
 ├── src/
-│   ├── main.c        # Application lifecycle, dry-run/preview orchestration & plotting
+│   ├── main.c        # Entry point: guided mode loop or CLI arguments, job orchestration
 │   ├── serial.c      # UART termios configuration and synchronous command streaming
 │   ├── image.c       # Downsampling and alpha-over-white compositing
 │   ├── color.c       # Chromatic separation and 4x4 Bayer pointillist assignment
 │   ├── preview.c     # Anti-aliased dot rendering and spec-compliant PNG / BMP writer
 │   ├── leveling.c    # 4-triangle corner/center interpolation and pen reference tracking
 │   ├── plotter.c     # Hardware motion, 5-point keyboard probe, and dynamic Z plotting
-│   └── ui.c          # Terminal UI, raw TTY key handling, and step-by-step guidance
+│   ├── ui.c          # Terminal UI, raw TTY key handling, and step-by-step guidance
+│   └── wizard.c      # Guided interactive setup: main menu, step-by-step prompts, port detection & file picker
 └── Makefile          # Out-of-source build into build/ producing ./plotter
 ```
 
 ---
 
 ## Requirements
-* **Hardware:** 3D Printer running Marlin firmware (or compatible), a custom pen mount, and a USB connection to the host. *(Not required for `--dry-run` / `--preview` mode.)*
+* **Hardware:** 3D Printer running Marlin firmware (or compatible), a custom pen mount, and a USB connection to the host. *(Not required for the "Preview only" menu option or `--dry-run` / `--preview` mode.)*
 * **Software:** A POSIX-compliant OS (Linux, macOS), GCC, and `make`.
 * **Dependencies:** Bundled `include/stb_image.h` (public domain image loader); preview PNG/BMP export is implemented directly in pure C with no extra libraries.
 
@@ -73,7 +76,58 @@ This compiles all modules in `src/` with `-O3` optimizations into `build/` and l
 
 ---
 
-## Usage & Command Line Arguments
+## Quick Start: Guided Mode (Recommended)
+
+After compiling (`make`), launch the guided assistant without any arguments (or with `-i` / `--interactive`):
+
+```bash
+./plotter
+```
+
+You are greeted by a main menu (`1) Plot an image with the printer`, `2) Preview only`, `3) Help`, `4) Quit`) and guided step by step through each setting. After a job finishes (or if you press `q` to cancel), you return to the main menu with your previous answers saved as defaults.
+
+| Step | What is asked | Suggestion / Default |
+| :--- | :--- | :--- |
+| **1. Input Image** | Pick an image from the current folder or enter a file/folder path | Previous image (if any) |
+| **2. Color Mode** | Choose `mono`, `rgb`, `rgbk`, or `cmyk` with pen list shown | `mono` (or previous choice) |
+| **3. USB Serial Port** *(Plot only)* | Pick an auto-detected USB port or type a device path (`r` rescans) | First detected port (or previous) |
+| **4. Pen Pressure (`Z` offset)** *(Plot only)* | Fine pressure adjustment (`-2.0` to `+2.0 mm`) | `-0.10 mm` (recommended) |
+| **5. Paper Leveling** *(Plot only)* | Enable or skip 5-point interactive paper calibration | Yes (recommended) |
+| **6. Preview Image** | Output filename (`.png` / `.bmp`); optional when plotting | `preview.png` (Preview only) / No (Plot) |
+
+```text
+========================================================================
+  CNC PEN PLOTTER CONTROLLER (v2.2) - GUIDED MODE
+========================================================================
+  This assistant guides you step by step through every setting.
+  - Press ENTER to accept suggested defaults.
+  - Type 'q' at any prompt to go back to the main menu.
+  Tip: Try 'Preview only' first to check your image without a printer.
+
+========================================================================
+  MAIN MENU
+========================================================================
+  1) Plot an image with the printer
+  2) Preview only - simulate the result, no printer needed (recommended first)
+  3) Help - what do I need?
+  4) Quit
+
+  Choose an option [1-4]: 2
+```
+
+**Tips for Guided Mode:**
+* Press **ENTER** alone at any prompt to accept the suggested default.
+* Type **`q`** at any prompt to cancel and return to the main menu.
+* Type a **number** to select from lists, or type a **folder path** (e.g., `~/Pictures`) in the image step to browse another directory.
+* You can **drag and drop** an image file directly into the terminal; surrounding quotes are stripped automatically.
+* Both dot (`.`) and comma (`,`) decimals are accepted for the Z pressure offset (e.g., `-0,1`).
+* If a serial port shows `[no permission]`, run `sudo usermod -aG dialout $USER` and log out and back in once.
+
+---
+
+## Advanced: Command-Line Arguments (Scripting)
+
+If you already know your parameters or want to run from a script without interactive setup prompts, you can pass everything directly on the command line:
 
 ### Live Plotting
 ```bash
@@ -93,12 +147,16 @@ This compiles all modules in `src/` with `-O3` optimizations into `build/` and l
    * `-0.1` / `-0.2`: Slightly firmer dot pressure (recommended for crisp dots).
    * `+0.1`: Slightly lighter touch for soft felt tips.
 4. **`[color_mode]`** *(optional, default `mono`)*: `mono`, `rgb` (`RED → GREEN → BLUE`), `rgbk` (`RED → GREEN → BLUE → BLACK`), or `cmyk` (`YELLOW → MAGENTA → CYAN → BLACK`).
-5. **`--dry-run`**: Analyzes the image, prints physical dimensions, dot counts, and estimated plot duration, and exports a preview image (default: `preview.png`) without opening any serial port.
-6. **`--preview <file.png|file.bmp>`**: Saves a simulated pointillism preview image showing every dot in its assigned pen color (works both standalone and alongside a live plot).
-7. **`--no-leveling`**: Skips the interactive 5-point paper leveling sequence and plots at the flat `VIRTUAL_ZERO_PLANE_Z` (`10.0 mm`).
+5. **`-i`, `--interactive`, `--wizard`**: Explicitly launches the guided interactive setup.
+6. **`--dry-run`**: Analyzes the image, prints physical dimensions, dot counts, and estimated plot duration, and exports a preview image (default: `preview.png`) without opening any serial port.
+7. **`--preview <file.png|file.bmp>`**: Saves a simulated pointillism preview image showing every dot in its assigned pen color (works both standalone and alongside a live plot).
+8. **`--no-leveling`**: Skips the interactive 5-point paper leveling sequence and plots at the flat `VIRTUAL_ZERO_PLANE_Z` (`10.0 mm`).
 
 **Example executions:**
 ```bash
+# Start the guided assistant (recommended)
+./plotter
+
 # Preview a 4-color RGBK job without connecting the printer
 ./plotter --dry-run illustration.png rgbk --preview preview_rgbk.png
 
@@ -112,6 +170,8 @@ This compiles all modules in `src/` with `-O3` optimizations into `build/` and l
 ---
 
 ## Step-by-Step Interactive Workflow
+
+0. **Guided Setup (or Command-Line Arguments):** If launched without arguments, the assistant prompts you for the mode, image, color mode, serial port, Z pressure, leveling preference, and optional preview.
 
 1. **Pre-Scan & Optional Preview:** Scales the image, builds the color dot matrix, prints the dot count per channel, and writes the preview image if requested.
 2. **Step 1 — Pre-Flight Safety Check:** Confirms the paper is taped flat and **no pen is inserted yet** before the printer homes.

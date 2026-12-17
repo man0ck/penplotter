@@ -9,9 +9,11 @@
 
 void ui_print_usage(const char *prog_name) {
     printf("========================================================================\n");
-    printf("  CNC PEN PLOTTER CONTROLLER (v2.1)\n");
+    printf("  CNC PEN PLOTTER CONTROLLER (v2.2)\n");
     printf("========================================================================\n\n");
-    printf("Live Plot Usage:\n");
+    printf("Guided Mode (recommended for beginners):\n");
+    printf("  %s   (run without arguments, or with -i / --interactive)\n\n", prog_name);
+    printf("Live Plot Usage (command-line):\n");
     printf("  %s <serial_port> <image_file> <z_offset> [color_mode] [options]\n\n", prog_name);
     printf("Dry-Run / Preview Usage (no printer required):\n");
     printf("  %s --dry-run <image_file> [color_mode] [--preview <output.png|bmp>]\n\n", prog_name);
@@ -29,6 +31,8 @@ void ui_print_usage(const char *prog_name) {
     printf("                    rgbk  - 4 passes (RED -> GREEN -> BLUE -> BLACK)\n");
     printf("                    cmyk  - 4 passes (YELLOW -> MAGENTA -> CYAN -> BLACK)\n\n");
     printf("Options:\n");
+    printf("  -i, --interactive, --wizard\n");
+    printf("                           Start the guided step-by-step assistant\n");
     printf("  --dry-run                Analyze image, print ETA, and save preview without printer\n");
     printf("  --preview <file.png|bmp> Save simulated pointillism preview image (default: %s)\n",
            DEFAULT_PREVIEW_PATH);
@@ -36,6 +40,7 @@ void ui_print_usage(const char *prog_name) {
            VIRTUAL_ZERO_PLANE_Z);
     printf("  -h, --help               Show this help message\n\n");
     printf("Examples:\n");
+    printf("  %s\n", prog_name);
     printf("  %s --dry-run artwork.png rgbk --preview check.png\n", prog_name);
     printf("  %s /dev/ttyUSB0 artwork.png -0.10\n", prog_name);
     printf("  %s /dev/ttyUSB0 artwork.png -0.10 rgbk --preview check.png\n", prog_name);
@@ -84,6 +89,7 @@ int ui_parse_args(int argc, char *argv[], cli_args_t *out_args) {
             out_args->preview_path = argv[++i];
         } else if (argv[i][0] == '-' && (argv[i][1] < '0' || argv[i][1] > '9') && argv[i][1] != '.') {
             printf("Error: Unknown option '%s'. Run '%s --help' for usage.\n", argv[i], argv[0]);
+            printf("Tip: run '%s' without arguments for the guided setup.\n", argv[0]);
             return -1;
         } else {
             if (pos_count >= 4) {
