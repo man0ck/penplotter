@@ -55,6 +55,10 @@ A lightweight, modular, POSIX-compliant C application that converts images into 
 │   ├── plotter.c     # Hardware motion, 5-point keyboard probe, and dynamic Z plotting
 │   ├── ui.c          # Terminal UI, raw TTY key handling, and step-by-step guidance
 │   └── wizard.c      # Guided interactive setup: main menu, step-by-step prompts, port detection & file picker
+├── tests/
+│   ├── test_framework.h # Lightweight dependency-free C unit test harness
+│   ├── test_unit.c      # Unit tests for image, color, leveling, preview, CLI, and wizard
+│   └── test_cli.sh      # End-to-end CLI and guided REPL integration tests
 └── Makefile          # Out-of-source build into build/ producing ./plotter
 ```
 
@@ -73,6 +77,15 @@ Open your terminal in the repository root and run:
 make
 ```
 This compiles all modules in `src/` with `-O3` optimizations into `build/` and links the `plotter` executable. Run `make clean` to remove build artifacts.
+
+## Running Tests
+
+Run the C unit tests and CLI/guided-mode integration tests with:
+
+```bash
+make test
+```
+This builds `build/test_unit` (testing `image`, `color`, `leveling`, `preview`, `ui`, and `wizard`) and executes `tests/test_cli.sh` against `./plotter`.
 
 ---
 
