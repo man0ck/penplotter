@@ -97,6 +97,12 @@
 /** Default filename written when --dry-run is used without --preview. */
 #define DEFAULT_PREVIEW_PATH     "preview.png"
 
+/** Hover clearance (mm) above VIRTUAL_ZERO_PLANE_Z during 2-point paper XY alignment checks. */
+#define ALIGNMENT_HOVER_OFFSET   1.0f
+
+/** Default file extension for saved multi-stage plotting jobs. */
+#define DEFAULT_JOB_EXT          ".plotjob"
+
 /** Path to the TX/RX serial communication log file. */
 #define PLOTTER_LOG_FILENAME     "plotter_log.txt"
 

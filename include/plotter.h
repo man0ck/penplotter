@@ -2,13 +2,38 @@
 #define PENPLOTTER_PLOTTER_H
 
 #include "color.h"
+#include "job_state.h"
 #include "leveling.h"
 #include "serial.h"
+#include "ui.h"
 
 /**
  * @file plotter.h
- * @brief CNC motion control sequences, 5-point paper leveling, multi-color swaps, and Boustrophedon engine.
+ * @brief CNC motion control sequences, 5-point paper leveling, XY alignment, staged passes, and Boustrophedon engine.
  */
+
+/**
+ * @brief Physical coordinates and metadata of a 2-point paper XY alignment reference target.
+ */
+typedef struct {
+    float phys_x;       /**< Physical printer X coordinate (mm). */
+    float phys_y;       /**< Physical printer Y coordinate (mm). */
+    pen_color_t pen;    /**< Pen color of the printed reference dot (or PEN_NONE for corner fallback). */
+    int is_printed_dot; /**< 1 if pointing at an already-printed dot, 0 for bounding-box corner fallback. */
+} alignment_point_t;
+
+/**
+ * @brief Configuration options for running a single-session or multi-stage plotting job.
+ */
+typedef struct {
+    float z_offset;               /**< Fine drawing pressure offset relative to paper surface (mm). */
+    leveling_mode_t leveling_mode;/**< Z calibration mode (full 5-point, center-only, or skip). */
+    pass_select_mode_t pass_select;/**< Which color pass(es) to plot in this session. */
+    int target_pass_index;        /**< 0-based pass index when pass_select == PASS_SELECT_SPECIFIC. */
+    int run_alignment_check;      /**< Non-zero to run 2-point paper XY alignment before leveling/plotting. */
+    int interactive_stage_pause;  /**< Non-zero to ask whether to continue or pause after each pass. */
+    const char *job_file;         /**< Optional .plotjob checkpoint file path (may be NULL). */
+} plotter_job_options_t;
 
 /**
  * @brief Homes X/Y/Z axes, moves to tool-change zone, and calibrates a pen at Z=VIRTUAL_ZERO_PLANE_Z.
@@ -70,6 +95,45 @@ int plotter_change_pen_sequence(serial_conn_t *conn,
  * @return int 0 on success, -1 on serial communication failure.
  */
 int plotter_finalize_sequence(serial_conn_t *conn);
+
+/**
+ * @brief Selects 2 maximally separated reference points for checking paper XY position and rotation.
+ *
+ * Uses already-printed dots from passes marked PASS_STATUS_DONE whenever at least 2 dots
+ * exist (minimizing distance to Front-Left for Point 1 and maximizing separation for Point 2).
+ * Falls back to Front-Left and Back-Right image bounding-box corners otherwise.
+ *
+ * @param plan    Computed color separation plan.
+ * @param state   Current job state (may be NULL, triggering corner fallback).
+ * @param out_pts Output array of 2 alignment points.
+ * @return int    0 on success, -1 on invalid arguments.
+ */
+int plotter_find_alignment_points(const color_plan_t *plan,
+                                  const job_state_t *state,
+                                  alignment_point_t out_pts[2]);
+
+/**
+ * @brief Guides the user through a 2-point hover check to verify or re-align paper XY placement.
+ *
+ * @param conn Pointer to an active serial connection.
+ * @param pts  Two alignment reference points produced by plotter_find_alignment_points().
+ * @return int 0 when both points are confirmed, -1 on abort or serial failure.
+ */
+int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts[2]);
+
+/**
+ * @brief Executes scheduled color passes for a fresh or resumed multi-stage job, saving checkpoints.
+ *
+ * @param conn  Pointer to an active serial connection.
+ * @param plan  Pointer to the pre-computed color separation plan.
+ * @param state Persistent job state updated and saved as passes complete.
+ * @param opts  Session options (pass selection, alignment check, leveling mode, pause behavior).
+ * @return int  0 on success (completed or paused cleanly), -1 on failure or user abort.
+ */
+int plotter_run_staged_job(serial_conn_t *conn,
+                           const color_plan_t *plan,
+                           job_state_t *state,
+                           const plotter_job_options_t *opts);
 
 /**
  * @brief Executes all active color passes with optional 5-point leveling and dynamic Z compensation.

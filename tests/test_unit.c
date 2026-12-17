@@ -3,7 +3,9 @@
 #include "color.h"
 #include "config.h"
 #include "image.h"
+#include "job_state.h"
 #include "leveling.h"
+#include "plotter.h"
 #include "preview.h"
 #include "ui.h"
 #include "wizard.h"
@@ -471,6 +473,208 @@ static void test_wizard_session_init(void) {
     ASSERT_NEAR(-0.10, session.args.z_offset, 1e-4);
 }
 
+/* --- Multi-Stage Job State & Alignment Tests --- */
+
+static void test_job_state_save_load_roundtrip(void) {
+    const char *job_path = "/tmp/penplotter_ut_state.plotjob";
+
+    unsigned char buf[16 * 4] = {0};
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            if (x < 2 && y < 2) {
+                set_rgba_pixel(buf, 4, x, y, 255, 255, 0, 255);
+            } else if (x >= 2 && y < 2) {
+                set_rgba_pixel(buf, 4, x, y, 255, 0, 255, 255);
+            } else if (x < 2 && y >= 2) {
+                set_rgba_pixel(buf, 4, x, y, 0, 255, 255, 255);
+            } else {
+                set_rgba_pixel(buf, 4, x, y, 0, 0, 0, 255);
+            }
+        }
+    }
+
+    image_data_t img = make_rgba_image(4, 4, buf);
+    image_dim_t dim = {4, 4, 4, 4};
+    color_plan_t plan;
+    ASSERT_EQ_INT(0, color_build_plan(&img, dim, COLOR_MODE_CMYK, &plan));
+
+    job_state_t state;
+    job_state_init(&state, "artwork/painting.png", "/dev/ttyUSB0", -0.15f, &plan);
+    state.pass_status[0] = PASS_STATUS_DONE;
+    state.completed_dots = 4;
+    state.completed_seconds = 12.5;
+    leveling_set_points(&state.mesh, 9.8f, 10.2f, 10.1f, 9.9f, 10.0f);
+
+    ASSERT_EQ_INT(0, job_state_save(job_path, &state));
+
+    job_state_t loaded;
+    ASSERT_EQ_INT(0, job_state_load(job_path, &loaded));
+    ASSERT_EQ_INT(JOB_STATE_VERSION, loaded.version);
+    ASSERT_EQ_STR("artwork/painting.png", loaded.image_path);
+    ASSERT_EQ_STR("/dev/ttyUSB0", loaded.serial_port);
+    ASSERT_EQ_INT(COLOR_MODE_CMYK, loaded.color_mode);
+    ASSERT_NEAR(-0.15, loaded.z_offset, 1e-4);
+    ASSERT_EQ_INT(4, loaded.target_width);
+    ASSERT_EQ_INT(4, loaded.target_height);
+    ASSERT_EQ_INT(4, loaded.pass_count);
+    ASSERT_EQ_INT(PASS_STATUS_DONE, loaded.pass_status[0]);
+    ASSERT_EQ_INT(PASS_STATUS_PENDING, loaded.pass_status[1]);
+    ASSERT_EQ_INT(PASS_STATUS_PENDING, loaded.pass_status[2]);
+    ASSERT_EQ_INT(PASS_STATUS_PENDING, loaded.pass_status[3]);
+    ASSERT_EQ_INT(4, loaded.completed_dots);
+    ASSERT_NEAR(12.5, loaded.completed_seconds, 1e-3);
+    ASSERT_EQ_INT(1, loaded.mesh.enabled);
+    ASSERT_NEAR(10.0f, loaded.mesh.z_pen_ref, 1e-4);
+    ASSERT_NEAR(-0.2f, loaded.mesh.delta_fl, 1e-4);
+
+    ASSERT_EQ_INT(0, job_state_validate_plan(&loaded, &plan));
+
+    color_plan_t mismatch_plan;
+    image_dim_t dim_other = {4, 4, 8, 8};
+    mismatch_plan = plan;
+    mismatch_plan.dim = dim_other;
+    ASSERT_EQ_INT(-1, job_state_validate_plan(&loaded, &mismatch_plan));
+
+    remove(job_path);
+    color_free_plan(&plan);
+}
+
+static void test_job_state_pass_selection_and_default_path(void) {
+    char job_name[128];
+    ASSERT_EQ_INT(0, job_state_default_path("/home/user/art/starry_night.png", job_name, sizeof(job_name)));
+    ASSERT_EQ_STR("starry_night.plotjob", job_name);
+    ASSERT_EQ_INT(0, job_state_default_path("wave", job_name, sizeof(job_name)));
+    ASSERT_EQ_STR("wave.plotjob", job_name);
+
+    unsigned char buf[16 * 4] = {0};
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            /* Only YELLOW and BLACK dots; MAGENTA and CYAN are empty */
+            if (x < 2) {
+                set_rgba_pixel(buf, 4, x, y, 255, 255, 0, 255);
+            } else {
+                set_rgba_pixel(buf, 4, x, y, 0, 0, 0, 255);
+            }
+        }
+    }
+    image_data_t img = make_rgba_image(4, 4, buf);
+    image_dim_t dim = {4, 4, 4, 4};
+    color_plan_t plan;
+    ASSERT_EQ_INT(0, color_build_plan(&img, dim, COLOR_MODE_CMYK, &plan));
+
+    job_state_t state;
+    job_state_init(&state, "wave.png", "/dev/ttyUSB0", -0.10f, &plan);
+    ASSERT_EQ_INT(PASS_STATUS_PENDING, state.pass_status[0]);
+    ASSERT_EQ_INT(PASS_STATUS_EMPTY, state.pass_status[1]);
+    ASSERT_EQ_INT(PASS_STATUS_EMPTY, state.pass_status[2]);
+    ASSERT_EQ_INT(PASS_STATUS_PENDING, state.pass_status[3]);
+    ASSERT_EQ_INT(2, job_state_count_remaining(&state, &plan));
+    ASSERT_EQ_INT(0, job_state_next_pending_pass(&state, &plan));
+
+    state.pass_status[0] = PASS_STATUS_DONE;
+    ASSERT_EQ_INT(1, job_state_count_remaining(&state, &plan));
+    ASSERT_EQ_INT(3, job_state_next_pending_pass(&state, &plan));
+
+    int idx = -1;
+    ASSERT_EQ_INT(0, job_state_resolve_pass_spec("next", &plan, &state, &idx));
+    ASSERT_EQ_INT(3, idx);
+    ASSERT_EQ_INT(0, job_state_resolve_pass_spec("4", &plan, &state, &idx));
+    ASSERT_EQ_INT(3, idx);
+    ASSERT_EQ_INT(0, job_state_resolve_pass_spec("black", &plan, &state, &idx));
+    ASSERT_EQ_INT(3, idx);
+    ASSERT_EQ_INT(-1, job_state_resolve_pass_spec("magenta", &plan, &state, &idx)); /* empty pass */
+    ASSERT_EQ_INT(-1, job_state_resolve_pass_spec("9", &plan, &state, &idx));
+
+    state.pass_status[3] = PASS_STATUS_DONE;
+    ASSERT_EQ_INT(0, job_state_count_remaining(&state, &plan));
+    ASSERT_EQ_INT(-1, job_state_next_pending_pass(&state, &plan));
+
+    color_free_plan(&plan);
+}
+
+static void test_plotter_find_alignment_points(void) {
+    unsigned char buf[16 * 4];
+    memset(buf, 255, sizeof(buf));
+    /* Place two YELLOW dots at (1, 2) and (3, 0) */
+    set_rgba_pixel(buf, 4, 1, 2, 255, 255, 0, 255);
+    set_rgba_pixel(buf, 4, 3, 0, 255, 255, 0, 255);
+    /* Place a BLACK dot at (0, 3) */
+    set_rgba_pixel(buf, 4, 0, 3, 0, 0, 0, 255);
+
+    image_data_t img = make_rgba_image(4, 4, buf);
+    image_dim_t dim = {4, 4, 4, 4};
+    color_plan_t plan;
+    ASSERT_EQ_INT(0, color_build_plan(&img, dim, COLOR_MODE_CMYK, &plan));
+
+    job_state_t state;
+    job_state_init(&state, "dots.png", "/dev/ttyUSB0", -0.10f, &plan);
+
+    /* Before any pass is DONE -> corner fallback */
+    alignment_point_t pts[2];
+    ASSERT_EQ_INT(0, plotter_find_alignment_points(&plan, &state, pts));
+    ASSERT_EQ_INT(0, pts[0].is_printed_dot);
+    ASSERT_EQ_INT(0, pts[1].is_printed_dot);
+    ASSERT_NEAR(PHYSICAL_OFFSET_X, pts[0].phys_x, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_Y, pts[0].phys_y, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_X + 3.0f * DOT_PITCH_MM, pts[1].phys_x, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 3.0f * DOT_PITCH_MM, pts[1].phys_y, 1e-4);
+
+    /* Mark YELLOW (pass 0) DONE -> selects the 2 printed yellow dots */
+    state.pass_status[0] = PASS_STATUS_DONE;
+    ASSERT_EQ_INT(0, plotter_find_alignment_points(&plan, &state, pts));
+    ASSERT_EQ_INT(1, pts[0].is_printed_dot);
+    ASSERT_EQ_INT(1, pts[1].is_printed_dot);
+    ASSERT_EQ_INT(PEN_YELLOW, pts[0].pen);
+    ASSERT_EQ_INT(PEN_YELLOW, pts[1].pen);
+    ASSERT_NEAR(PHYSICAL_OFFSET_X + 1.0f * DOT_PITCH_MM, pts[0].phys_x, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 1.0f * DOT_PITCH_MM, pts[0].phys_y, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_X + 3.0f * DOT_PITCH_MM, pts[1].phys_x, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 3.0f * DOT_PITCH_MM, pts[1].phys_y, 1e-4);
+
+    color_free_plan(&plan);
+}
+
+static void test_ui_parse_staged_and_resume_args(void) {
+    cli_args_t args;
+
+    char *argv_job[] = {
+        "plotter", "/dev/ttyUSB0", "art.png", "-0.10", "cmyk",
+        "--job", "art.plotjob", "--pass", "1"
+    };
+    ASSERT_EQ_INT(0, ui_parse_args(9, argv_job, &args));
+    ASSERT_EQ_STR("art.plotjob", args.job_file);
+    ASSERT_EQ_INT(0, args.resume_job);
+    ASSERT_EQ_INT(PASS_SELECT_SPECIFIC, args.pass_select);
+    ASSERT_EQ_STR("1", args.pass_spec);
+
+    char *argv_res_def[] = {"plotter", "--resume", "art.plotjob"};
+    ASSERT_EQ_INT(0, ui_parse_args(3, argv_res_def, &args));
+    ASSERT_EQ_INT(1, args.resume_job);
+    ASSERT_EQ_STR("art.plotjob", args.job_file);
+    ASSERT_EQ_INT(PASS_SELECT_NEXT, args.pass_select);
+    ASSERT_EQ_INT(1, args.run_alignment_check);
+    ASSERT_EQ_INT(0, args.alignment_explicit);
+    ASSERT_EQ_INT(0, args.leveling_explicit);
+
+    char *argv_res_ovr[] = {
+        "plotter", "--resume", "art.plotjob",
+        "--pass", "magenta", "--port", "/dev/ttyACM0",
+        "--z-offset", "-0.20", "--center-touch", "--no-align"
+    };
+    ASSERT_EQ_INT(0, ui_parse_args(11, argv_res_ovr, &args));
+    ASSERT_EQ_INT(1, args.resume_job);
+    ASSERT_EQ_INT(PASS_SELECT_SPECIFIC, args.pass_select);
+    ASSERT_EQ_STR("magenta", args.pass_spec);
+    ASSERT_EQ_INT(1, args.has_port_override);
+    ASSERT_EQ_STR("/dev/ttyACM0", args.serial_port);
+    ASSERT_EQ_INT(1, args.has_z_offset_override);
+    ASSERT_NEAR(-0.20, args.z_offset, 1e-4);
+    ASSERT_EQ_INT(LEVELING_MODE_CENTER_ONLY, args.leveling_mode);
+    ASSERT_EQ_INT(1, args.leveling_explicit);
+    ASSERT_EQ_INT(0, args.run_alignment_check);
+    ASSERT_EQ_INT(1, args.alignment_explicit);
+}
+
 int main(void) {
     printf("=== Pen Plotter Unit Tests ===\n");
 
@@ -496,6 +700,11 @@ int main(void) {
     RUN_TEST(test_ui_parse_errors);
 
     RUN_TEST(test_wizard_session_init);
+
+    RUN_TEST(test_job_state_save_load_roundtrip);
+    RUN_TEST(test_job_state_pass_selection_and_default_path);
+    RUN_TEST(test_plotter_find_alignment_points);
+    RUN_TEST(test_ui_parse_staged_and_resume_args);
 
     TEST_SUMMARY();
 }

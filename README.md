@@ -16,11 +16,12 @@
   </table>
 </p>
 
-# CNC Pen Plotter Controller (v2.2)
+# CNC Pen Plotter Controller (v2.3)
 
 A lightweight, modular, POSIX-compliant C application that converts images into pointillism G-code and streams it directly to a 3D printer (e.g., Creality Ender 3) via USB serial communication. It repurposes a standard FDM 3D printer into a high-precision single- or multi-color 2D pen plotter.
 
 ## Key Features
+* **Multi-Stage / Multi-Day Color Plotting & Paper Re-Alignment:** Print one color pass at a time, save progress to a `.plotjob` checkpoint file, power off the printer overnight, and resume the next color on another day—complete with a safe **2-point hover XY paper alignment check** (`[L]` lift toggle to `25 mm`, `[R]` repeat) and flexible Z re-calibration (full 5-point re-leveling or quick 1-point center touch-off).
 * **Guided Interactive Mode (No Arguments Needed):** Simply run `./plotter` and follow a beginner-friendly REPL loop with plain-language explanations, auto-detected USB serial ports, an image file picker, suggested defaults, and remembered answers across repeat jobs.
 * **Preview Image & Printer-Free Dry-Run (`Preview only` / `--dry-run`):** Simulate the exact pointillism dot matrix and color separation into a crisp PNG or BMP preview image—plus physical size, dot count, and time estimate—without connecting a printer.
 * **5-Point Interactive Paper Leveling:** Interactively calibrate the 4 image corners plus the center via keyboard (`0.50`, `0.10`, `0.05`, and `0.02 mm` precision steps). Builds a 4-triangle piecewise-linear surface mesh that dynamically compensates bed tilt and paper sag for every single dot. On Pass 2+, only a quick 1-point center touch-off is needed to match the new pen length while keeping the saved bed shape.
@@ -39,6 +40,7 @@ A lightweight, modular, POSIX-compliant C application that converts images into 
 │   ├── serial.h      # POSIX UART connection & G-code TX/RX interface
 │   ├── image.h       # Image loading, bed aspect-ratio scaling, RGBA block sampling
 │   ├── color.h       # Channel analysis (MONO/RGB/RGBK/CMYK) & multi-pass planning
+│   ├── job_state.h   # Multi-stage .plotjob checkpoint persistence & pass selection
 │   ├── preview.h     # Pointillism PNG / BMP preview renderer (zero external encoder deps)
 │   ├── leveling.h    # 5-point piecewise-linear paper surface mesh & Z interpolation
 │   ├── plotter.h     # CNC homing, interactive leveling, pen swaps, and plotting loop
@@ -50,6 +52,7 @@ A lightweight, modular, POSIX-compliant C application that converts images into 
 │   ├── serial.c      # UART termios configuration and synchronous command streaming
 │   ├── image.c       # Downsampling and alpha-over-white compositing
 │   ├── color.c       # Chromatic separation and 4x4 Bayer pointillist assignment
+│   ├── job_state.c   # .plotjob serialization, plan validation, and pass resolution
 │   ├── preview.c     # Anti-aliased dot rendering and spec-compliant PNG / BMP writer
 │   ├── leveling.c    # 4-triangle corner/center interpolation and pen reference tracking
 │   ├── plotter.c     # Hardware motion, 5-point keyboard probe, and dynamic Z plotting
@@ -97,20 +100,21 @@ After compiling (`make`), launch the guided assistant without any arguments (or 
 ./plotter
 ```
 
-You are greeted by a main menu (`1) Plot an image with the printer`, `2) Preview only`, `3) Help`, `4) Quit`) and guided step by step through each setting. After a job finishes (or if you press `q` to cancel), you return to the main menu with your previous answers saved as defaults.
+You are greeted by a main menu (`1) Plot an image with the printer`, `2) Resume a saved multi-stage job`, `3) Preview only`, `4) Help`, `5) Quit`) and guided step by step through each setting. After a job finishes (or if you press `q` to cancel), you return to the main menu with your previous answers saved as defaults.
 
 | Step | What is asked | Suggestion / Default |
 | :--- | :--- | :--- |
 | **1. Input Image** | Pick an image from the current folder or enter a file/folder path | Previous image (if any) |
 | **2. Color Mode** | Choose `mono`, `rgb`, `rgbk`, or `cmyk` with pen list shown | `mono` (or previous choice) |
-| **3. USB Serial Port** *(Plot only)* | Pick an auto-detected USB port or type a device path (`r` rescans) | First detected port (or previous) |
-| **4. Pen Pressure (`Z` offset)** *(Plot only)* | Fine pressure adjustment (`-2.0` to `+2.0 mm`) | `-0.10 mm` (recommended) |
-| **5. Paper Leveling** *(Plot only)* | Enable or skip 5-point interactive paper calibration | Yes (recommended) |
-| **6. Preview Image** | Output filename (`.png` / `.bmp`); optional when plotting | `preview.png` (Preview only) / No (Plot) |
+| **3. Schedule** *(Multi-color plot only)* | Print all colors in one session or **Multi-stage** (`.plotjob` checkpoint) | All at once |
+| **4. USB Serial Port** *(Plot only)* | Pick an auto-detected USB port or type a device path (`r` rescans) | First detected port (or previous) |
+| **5. Pen Pressure (`Z` offset)** *(Plot only)* | Fine pressure adjustment (`-2.0` to `+2.0 mm`) | `-0.10 mm` (recommended) |
+| **6. Paper Leveling** *(Plot only)* | Enable or skip 5-point interactive paper calibration | Yes (recommended) |
+| **7. Preview Image** | Output filename (`.png` / `.bmp`); optional when plotting | `preview.png` (Preview only) / No (Plot) |
 
 ```text
 ========================================================================
-  CNC PEN PLOTTER CONTROLLER (v2.2) - GUIDED MODE
+  CNC PEN PLOTTER CONTROLLER (v2.3) - GUIDED MODE
 ========================================================================
   This assistant guides you step by step through every setting.
   - Press ENTER to accept suggested defaults.
@@ -121,11 +125,12 @@ You are greeted by a main menu (`1) Plot an image with the printer`, `2) Preview
   MAIN MENU
 ========================================================================
   1) Plot an image with the printer
-  2) Preview only - simulate the result, no printer needed (recommended first)
-  3) Help - what do I need?
-  4) Quit
+  2) Resume a saved multi-stage job (continue next color)
+  3) Preview only - simulate the result, no printer needed (recommended first)
+  4) Help - what do I need?
+  5) Quit
 
-  Choose an option [1-4]: 2
+  Choose an option [1-5]: 3
 ```
 
 **Tips for Guided Mode:**
@@ -138,13 +143,31 @@ You are greeted by a main menu (`1) Plot an image with the printer`, `2) Preview
 
 ---
 
+## Multi-Stage / Multi-Day Color Plotting
+
+Large multi-color artworks (such as `cmyk` or `rgbk`) do not have to be finished in a single day. You can split a job across multiple sessions while keeping both XY registration and Z pen pressure accurate:
+
+1. **Start a Multi-Stage Job:** Choose **Multi-stage** in Guided Mode (or pass `--job poster.plotjob --pass 1`). After each color pass completes, the `.plotjob` checkpoint records which passes are `[DONE]`, total dots/time, and the calibrated 5-point surface mesh.
+2. **Pause Overnight:** When prompted after a pass (or after a single-pass run), choose **stop & save**, unclamp and cap your pen so it stays fresh, and leave the paper taped flat on the bed if possible (or mark a corner before removing it).
+3. **Resume the Next Day (`2) Resume a saved multi-stage job` or `--resume poster.plotjob`):**
+   * **Homing Without Pen (`G28`):** The printer homes safely before you clamp the next pen at `(X=45.0, Y=35.0, Z=10.0 mm)`.
+   * **2-Point Paper XY Alignment Check:** The head lifts to `Z=25.0 mm` before every XY travel and lowers to hover safely (`Z=11.0 mm`) over 2 maximally separated already-printed dots (checking both position and rotation without touching ink). Use `L` to lift to `Z=25.0 mm` whenever you need to shift or rotate the paper, `L` again to lower and inspect, and `R` to re-check from Point 1.
+   * **Z Depth Re-Calibration:** Choose **Full 5-point paper leveling** (recommended if the paper was moved or the printer was powered off) or **Quick 1-point center touch-off** (if the paper stayed taped and only the new pen length needs matching).
+
+---
+
 ## Advanced: Command-Line Arguments (Scripting)
 
 If you already know your parameters or want to run from a script without interactive setup prompts, you can pass everything directly on the command line:
 
 ### Live Plotting
 ```bash
-./plotter <serial_port> <image_file> <z_offset> [color_mode] [--preview <file>] [--no-leveling]
+./plotter <serial_port> <image_file> <z_offset> [color_mode] [options]
+```
+
+### Resume Multi-Stage Job
+```bash
+./plotter --resume <job_file.plotjob> [--pass <all|next|1-4|color>] [options]
 ```
 
 ### Dry-Run & Preview (No Printer Required)
@@ -163,7 +186,12 @@ If you already know your parameters or want to run from a script without interac
 5. **`-i`, `--interactive`, `--wizard`**: Explicitly launches the guided interactive setup.
 6. **`--dry-run`**: Analyzes the image, prints physical dimensions, dot counts, and estimated plot duration, and exports a preview image (default: `preview.png`) without opening any serial port.
 7. **`--preview <file.png|file.bmp>`**: Saves a simulated pointillism preview image showing every dot in its assigned pen color (works both standalone and alongside a live plot).
-8. **`--no-leveling`**: Skips the interactive 5-point paper leveling sequence and plots at the flat `VIRTUAL_ZERO_PLANE_Z` (`10.0 mm`).
+8. **`--job <file.plotjob>`**: Saves multi-stage progress and the 5-point bed mesh to a checkpoint file.
+9. **`--resume <file.plotjob>`**: Resumes a saved multi-stage job (`--pass next`, `--align`, and `--relevel` enabled by default).
+10. **`--pass <all|next|1-4|color>`**: Chooses which pass(es) to plot (e.g., `--pass 1`, `--pass next`, `--pass magenta`).
+11. **`--port <serial_port>` / `--z-offset <mm>`**: Overrides the serial port or Z pressure saved in a `.plotjob` file.
+12. **`--align` / `--no-align`**: Enables or skips the 2-point paper XY hover alignment check.
+13. **`--relevel` / `--center-touch` / `--no-leveling`**: Selects full 5-point leveling, quick 1-point center touch-off (reusing the saved 5-point bed shape), or flat `Z=10.0 mm` without leveling.
 
 **Example executions:**
 ```bash
@@ -176,8 +204,14 @@ If you already know your parameters or want to run from a script without interac
 # Live monochrome plot with interactive 5-point paper leveling
 ./plotter /dev/ttyUSB0 my_artwork.png -0.10
 
-# Live 4-color CMYK plot + save preview image beforehand
-./plotter /dev/ttyUSB0 poster.png -0.10 cmyk --preview poster_check.png
+# Day 1: Start a 4-color CMYK plot, print Pass 1 (YELLOW), and save progress
+./plotter /dev/ttyUSB0 poster.png -0.10 cmyk --job poster.plotjob --pass 1
+
+# Day 2: Resume next unfinished pass with 2-point XY alignment & full 5-point re-leveling
+./plotter --resume poster.plotjob
+
+# Day 2 (paper stayed taped): Resume MAGENTA pass with quick 1-point center touch-off
+./plotter --resume poster.plotjob --pass magenta --center-touch --no-align
 ```
 
 ---

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "ui.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -386,68 +387,408 @@ static int execute_single_color_pass(serial_conn_t *conn,
     return 0;
 }
 
-int plotter_run_job(serial_conn_t *conn,
-                    const color_plan_t *plan,
-                    float z_offset,
-                    int skip_leveling) {
-    if (conn == NULL || plan == NULL) {
+int plotter_find_alignment_points(const color_plan_t *plan,
+                                  const job_state_t *state,
+                                  alignment_point_t out_pts[2]) {
+    if (plan == NULL || out_pts == NULL) {
         return -1;
+    }
+
+    int w = plan->dim.target_width;
+    int h = plan->dim.target_height;
+
+    int done_pen_mask[8] = {0};
+    if (state != NULL) {
+        for (int p = 0; p < plan->pass_count; p++) {
+            if (state->pass_status[p] == PASS_STATUS_DONE) {
+                int pen_idx = (int)plan->pass_order[p];
+                if (pen_idx > 0 && pen_idx < 8) {
+                    done_pen_mask[pen_idx] = 1;
+                }
+            }
+        }
+    }
+
+    /* Point 1: printed dot closest to physical Front-Left (target_x = 0, target_y = h - 1) */
+    int found_p1 = 0;
+    long best_fl_dist = LONG_MAX;
+    int p1_x = 0;
+    int p1_y = 0;
+    pen_color_t p1_pen = PEN_NONE;
+
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            pen_color_t c = (pen_color_t)plan->grid[y * w + x];
+            if (c > PEN_NONE && (int)c < 8 && done_pen_mask[(int)c]) {
+                long dx = (long)x;
+                long dy = (long)(h - 1 - y);
+                long d2 = dx * dx + dy * dy;
+                if (!found_p1 || d2 < best_fl_dist) {
+                    found_p1 = 1;
+                    best_fl_dist = d2;
+                    p1_x = x;
+                    p1_y = y;
+                    p1_pen = c;
+                }
+            }
+        }
+    }
+
+    /* Point 2: printed dot farthest from Point 1 for best rotation sensitivity */
+    int found_p2 = 0;
+    long best_sep_dist = 0;
+    int p2_x = 0;
+    int p2_y = 0;
+    pen_color_t p2_pen = PEN_NONE;
+
+    if (found_p1) {
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                pen_color_t c = (pen_color_t)plan->grid[y * w + x];
+                if (c > PEN_NONE && (int)c < 8 && done_pen_mask[(int)c]) {
+                    long dx = (long)(x - p1_x);
+                    long dy = (long)(y - p1_y);
+                    long d2 = dx * dx + dy * dy;
+                    if (d2 > best_sep_dist) {
+                        found_p2 = 1;
+                        best_sep_dist = d2;
+                        p2_x = x;
+                        p2_y = y;
+                        p2_pen = c;
+                    }
+                }
+            }
+        }
+    }
+
+    if (found_p1 && found_p2) {
+        out_pts[0].phys_x = PHYSICAL_OFFSET_X + ((float)p1_x * DOT_PITCH_MM);
+        out_pts[0].phys_y = PHYSICAL_OFFSET_Y + ((float)(h - 1 - p1_y) * DOT_PITCH_MM);
+        out_pts[0].pen = p1_pen;
+        out_pts[0].is_printed_dot = 1;
+
+        out_pts[1].phys_x = PHYSICAL_OFFSET_X + ((float)p2_x * DOT_PITCH_MM);
+        out_pts[1].phys_y = PHYSICAL_OFFSET_Y + ((float)(h - 1 - p2_y) * DOT_PITCH_MM);
+        out_pts[1].pen = p2_pen;
+        out_pts[1].is_printed_dot = 1;
+        return 0;
+    }
+
+    /* Corner fallback when fewer than 2 printed dots exist */
+    int max_x_step = (w > 1) ? (w - 1) : 0;
+    int max_y_step = (h > 1) ? (h - 1) : 0;
+
+    out_pts[0].phys_x = PHYSICAL_OFFSET_X;
+    out_pts[0].phys_y = PHYSICAL_OFFSET_Y;
+    out_pts[0].pen = PEN_NONE;
+    out_pts[0].is_printed_dot = 0;
+
+    out_pts[1].phys_x = PHYSICAL_OFFSET_X + ((float)max_x_step * DOT_PITCH_MM);
+    out_pts[1].phys_y = PHYSICAL_OFFSET_Y + ((float)max_y_step * DOT_PITCH_MM);
+    out_pts[1].pen = PEN_NONE;
+    out_pts[1].is_printed_dot = 0;
+    return 0;
+}
+
+int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts[2]) {
+    if (conn == NULL || pts == NULL) {
+        return -1;
+    }
+
+    const float z_min = VIRTUAL_ZERO_PLANE_Z - MAX_Z_OFFSET;
+    const float z_max = SAFE_TRAVEL_Z;
+    const float default_hover_z = VIRTUAL_ZERO_PLANE_Z + ALIGNMENT_HOVER_OFFSET;
+
+    ui_print_alignment_intro();
+
+    for (int idx = 0; idx < 2; idx++) {
+        char label[96];
+        if (pts[idx].is_printed_dot) {
+            snprintf(label, sizeof(label), "PRINTED %s DOT (Point %d)",
+                     color_pen_name(pts[idx].pen), idx + 1);
+        } else {
+            snprintf(label, sizeof(label), "%s",
+                     (idx == 0) ? "FRONT-LEFT IMAGE CORNER" : "BACK-RIGHT IMAGE CORNER");
+        }
+
+        ui_print_alignment_point_header(idx + 1, 2, label, pts[idx].phys_x, pts[idx].phys_y);
+
+        if (move_to_probe_point(conn, SAFE_TRAVEL_Z,
+                                pts[idx].phys_x, pts[idx].phys_y, default_hover_z) != 0) {
+            return -1;
+        }
+
+        float current_z = default_hover_z;
+        float saved_hover_z = default_hover_z;
+        float step_mm = LEVELING_STEP_MEDIUM;
+        int is_lifted = 0;
+        int hit_limit = 0;
+
+        ui_print_alignment_status(current_z, step_mm, is_lifted, hit_limit);
+
+        for (;;) {
+            jog_key_t key = ui_read_jog_key();
+            hit_limit = 0;
+            int moved = 0;
+            int fast_move = 0;
+
+            switch (key) {
+                case JOG_KEY_UP:
+                    if (!is_lifted) {
+                        float next_z = current_z + step_mm;
+                        if (next_z > z_max) {
+                            next_z = z_max;
+                            hit_limit = 1;
+                        }
+                        if (next_z != current_z) {
+                            current_z = next_z;
+                            moved = 1;
+                        }
+                    }
+                    break;
+                case JOG_KEY_DOWN:
+                    if (!is_lifted) {
+                        float next_z = current_z - step_mm;
+                        if (next_z < z_min) {
+                            next_z = z_min;
+                            hit_limit = 1;
+                        }
+                        if (next_z != current_z) {
+                            current_z = next_z;
+                            moved = 1;
+                        }
+                    }
+                    break;
+                case JOG_KEY_STEP_COARSE:
+                    step_mm = LEVELING_STEP_COARSE;
+                    break;
+                case JOG_KEY_STEP_MEDIUM:
+                    step_mm = LEVELING_STEP_MEDIUM;
+                    break;
+                case JOG_KEY_STEP_FINE:
+                    step_mm = LEVELING_STEP_FINE;
+                    break;
+                case JOG_KEY_STEP_ULTRAFINE:
+                    step_mm = LEVELING_STEP_ULTRAFINE;
+                    break;
+                case JOG_KEY_LIFT_TOGGLE:
+                    if (!is_lifted) {
+                        saved_hover_z = current_z;
+                        current_z = SAFE_TRAVEL_Z;
+                        is_lifted = 1;
+                    } else {
+                        current_z = saved_hover_z;
+                        is_lifted = 0;
+                    }
+                    moved = 1;
+                    fast_move = 1;
+                    break;
+                case JOG_KEY_REPEAT:
+                    printf("\n    Repeating alignment check from Point 1...\n");
+                    idx = -1;
+                    goto next_point;
+                case JOG_KEY_CONFIRM:
+                    printf("\n    Alignment point %d/2 confirmed.\n", idx + 1);
+                    goto next_point;
+                case JOG_KEY_ABORT:
+                    printf("\n\nAlignment aborted by user. Lifting pen to safe height (Z=%.2f mm)...\n",
+                           SAFE_TRAVEL_Z);
+                    serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", SAFE_TRAVEL_Z, FEEDRATE_Z_SETUP);
+                    serial_send_gcode(conn, "M400");
+                    return -1;
+                case JOG_KEY_NONE:
+                default:
+                    continue;
+            }
+
+            if (moved) {
+                int feed = fast_move ? FEEDRATE_Z_SETUP : FEEDRATE_Z_PLOT;
+                if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", current_z, feed) != 0) {
+                    return -1;
+                }
+                if (serial_send_gcode(conn, "M400") != 0) {
+                    return -1;
+                }
+            }
+
+            ui_print_alignment_status(current_z, step_mm, is_lifted, hit_limit);
+        }
+
+    next_point:
+        ;
+    }
+
+    if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", SAFE_TRAVEL_Z, FEEDRATE_Z_SETUP) != 0) {
+        return -1;
+    }
+    if (serial_send_gcode(conn, "M400") != 0) {
+        return -1;
+    }
+
+    printf("Paper XY alignment verified.\n");
+    return 0;
+}
+
+static int apply_initial_leveling(serial_conn_t *conn,
+                                  const color_plan_t *plan,
+                                  job_state_t *state,
+                                  pen_color_t pen,
+                                  const plotter_job_options_t *opts) {
+    if (opts->leveling_mode == LEVELING_MODE_SKIP) {
+        leveling_init_flat(&state->mesh, plan->dim);
+        printf("Skipping paper leveling (using flat Z=%.2f mm).\n", VIRTUAL_ZERO_PLANE_Z);
+        return 0;
+    }
+
+    if (opts->leveling_mode == LEVELING_MODE_CENTER_ONLY) {
+        if (state->mesh.enabled) {
+            if (plotter_run_center_touch_calibration(conn, &state->mesh, pen) != 0) {
+                return -1;
+            }
+            if (opts->job_file != NULL && job_state_save(opts->job_file, state) != 0) {
+                fprintf(stderr, "Warning: Could not save updated center Z to '%s'.\n", opts->job_file);
+            }
+            return 0;
+        }
+        printf("No saved 5-point mesh found; running full 5-point leveling instead.\n");
+    }
+
+    if (plotter_run_5point_leveling(conn, &state->mesh, pen) != 0) {
+        return -1;
+    }
+    if (opts->job_file != NULL && job_state_save(opts->job_file, state) != 0) {
+        fprintf(stderr, "Warning: Could not save calibrated bed mesh to '%s'.\n", opts->job_file);
+    }
+    return 0;
+}
+
+int plotter_run_staged_job(serial_conn_t *conn,
+                           const color_plan_t *plan,
+                           job_state_t *state,
+                           const plotter_job_options_t *opts) {
+    if (conn == NULL || plan == NULL || state == NULL || opts == NULL) {
+        return -1;
+    }
+
+    int scheduled[MAX_COLOR_PASSES];
+    int scheduled_count = 0;
+
+    if (opts->pass_select == PASS_SELECT_NEXT) {
+        int next_p = job_state_next_pending_pass(state, plan);
+        if (next_p >= 0) {
+            scheduled[scheduled_count++] = next_p;
+        }
+    } else if (opts->pass_select == PASS_SELECT_SPECIFIC) {
+        int p = opts->target_pass_index;
+        if (p >= 0 && p < plan->pass_count && plan->pass_dots[p] > 0) {
+            scheduled[scheduled_count++] = p;
+        }
+    } else {
+        for (int p = 0; p < plan->pass_count; p++) {
+            if (plan->pass_dots[p] <= 0) {
+                printf("Skipping [%s] pass (0 dots in image).\n", color_pen_name(plan->pass_order[p]));
+                continue;
+            }
+            if (state->pass_status[p] == PASS_STATUS_DONE) {
+                printf("Skipping [%s] pass (already marked DONE).\n", color_pen_name(plan->pass_order[p]));
+                continue;
+            }
+            scheduled[scheduled_count++] = p;
+        }
+    }
+
+    if (scheduled_count == 0) {
+        printf("Nothing to plot: no pending or selected non-empty passes remain.\n");
+        return 0;
     }
 
     ui_prompt_preflight_check();
 
-    bed_mesh_t mesh;
-    leveling_init_flat(&mesh, plan->dim);
-
-    int completed_dots = 0;
-    double completed_seconds = 0.0;
-    int active_idx = 0;
+    int completed_dots = state->completed_dots;
+    double completed_seconds = state->completed_seconds;
     pen_color_t previous_pen = PEN_NONE;
 
-    for (int p = 0; p < plan->pass_count; p++) {
+    for (int s_idx = 0; s_idx < scheduled_count; s_idx++) {
+        int p = scheduled[s_idx];
         pen_color_t pen = plan->pass_order[p];
         int pass_dots = plan->pass_dots[p];
 
-        if (pass_dots <= 0) {
-            printf("Skipping [%s] pass (0 dots in image).\n", color_pen_name(pen));
-            continue;
-        }
-
-        active_idx++;
-
-        if (active_idx == 1) {
-            if (plotter_home_and_calibrate_pen(conn, pen, active_idx, plan->active_passes) != 0) {
+        if (s_idx == 0) {
+            if (plotter_home_and_calibrate_pen(conn, pen, 1, scheduled_count) != 0) {
                 return -1;
             }
-            if (!skip_leveling) {
-                if (plotter_run_5point_leveling(conn, &mesh, pen) != 0) {
+            if (opts->run_alignment_check) {
+                alignment_point_t align_pts[2];
+                if (plotter_find_alignment_points(plan, state, align_pts) != 0) {
+                    return -1;
+                }
+                if (plotter_run_paper_alignment(conn, align_pts) != 0) {
+                    return -1;
+                }
+            }
+            if (apply_initial_leveling(conn, plan, state, pen, opts) != 0) {
+                return -1;
+            }
+        } else {
+            if (opts->interactive_stage_pause) {
+                if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", SAFE_TRAVEL_Z, FEEDRATE_Z_SETUP) != 0) {
+                    return -1;
+                }
+                if (serial_send_gcode_fmt(conn, "G1 X%.1f Y%.1f F%d",
+                                          TOOL_CHANGE_X, TOOL_CHANGE_Y, FEEDRATE_XY_TRAVEL) != 0) {
+                    return -1;
+                }
+                if (serial_send_gcode(conn, "M400") != 0) {
+                    return -1;
+                }
+
+                int remaining_now = job_state_count_remaining(state, plan);
+                if (!ui_prompt_stage_continue(previous_pen, pen, remaining_now)) {
+                    break;
+                }
+
+                ui_prompt_pen_removal(previous_pen, pen);
+                if (plotter_home_and_calibrate_pen(conn, pen, s_idx + 1, scheduled_count) != 0) {
                     return -1;
                 }
             } else {
-                printf("Skipping 5-point leveling (--no-leveling active; using flat Z=%.2f mm).\n",
-                       VIRTUAL_ZERO_PLANE_Z);
-            }
-        } else {
-            if (plotter_change_pen_sequence(conn, previous_pen, pen, active_idx, plan->active_passes) != 0) {
-                return -1;
-            }
-            if (!skip_leveling) {
-                if (plotter_run_center_touch_calibration(conn, &mesh, pen) != 0) {
+                if (plotter_change_pen_sequence(conn, previous_pen, pen, s_idx + 1, scheduled_count) != 0) {
                     return -1;
+                }
+            }
+
+            if (opts->leveling_mode != LEVELING_MODE_SKIP) {
+                if (plotter_run_center_touch_calibration(conn, &state->mesh, pen) != 0) {
+                    return -1;
+                }
+                if (opts->job_file != NULL && job_state_save(opts->job_file, state) != 0) {
+                    fprintf(stderr, "Warning: Could not save updated center Z to '%s'.\n", opts->job_file);
                 }
             }
         }
 
         if (execute_single_color_pass(conn,
                                       plan,
-                                      &mesh,
+                                      &state->mesh,
                                       pen,
                                       pass_dots,
-                                      active_idx,
-                                      z_offset,
+                                      s_idx + 1,
+                                      opts->z_offset,
                                       &completed_dots,
                                       &completed_seconds) != 0) {
             return -1;
+        }
+
+        state->pass_status[p] = PASS_STATUS_DONE;
+        state->completed_dots = completed_dots;
+        state->completed_seconds = completed_seconds;
+
+        if (opts->job_file != NULL) {
+            if (job_state_save(opts->job_file, state) != 0) {
+                fprintf(stderr, "Warning: Could not save job checkpoint to '%s'.\n", opts->job_file);
+            } else {
+                printf("Saved checkpoint [%s DONE] to '%s'.\n", color_pen_name(pen), opts->job_file);
+            }
         }
 
         previous_pen = pen;
@@ -457,6 +798,36 @@ int plotter_run_job(serial_conn_t *conn,
         return -1;
     }
 
-    ui_print_job_complete(completed_dots, completed_seconds);
+    int remaining = job_state_count_remaining(state, plan);
+    if (remaining == 0) {
+        ui_print_job_complete(state->completed_dots, state->completed_seconds);
+    } else {
+        int next_idx = job_state_next_pending_pass(state, plan);
+        pen_color_t next_pen = (next_idx >= 0) ? plan->pass_order[next_idx] : PEN_NONE;
+        ui_print_stage_paused(opts->job_file, previous_pen, next_pen, remaining);
+    }
     return 0;
+}
+
+int plotter_run_job(serial_conn_t *conn,
+                    const color_plan_t *plan,
+                    float z_offset,
+                    int skip_leveling) {
+    if (conn == NULL || plan == NULL) {
+        return -1;
+    }
+
+    job_state_t state;
+    job_state_init(&state, "", "", z_offset, plan);
+
+    plotter_job_options_t opts;
+    opts.z_offset = z_offset;
+    opts.leveling_mode = skip_leveling ? LEVELING_MODE_SKIP : LEVELING_MODE_FULL_5POINT;
+    opts.pass_select = PASS_SELECT_ALL;
+    opts.target_pass_index = -1;
+    opts.run_alignment_check = 0;
+    opts.interactive_stage_pause = 0;
+    opts.job_file = NULL;
+
+    return plotter_run_staged_job(conn, plan, &state, &opts);
 }

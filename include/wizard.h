@@ -16,7 +16,9 @@ typedef struct {
     char image_path[PATH_MAX];   /**< Selected input image file path. */
     char serial_port[PATH_MAX];  /**< Selected USB serial port path. */
     char preview_path[PATH_MAX]; /**< Selected preview output image path. */
-    char browse_dir[PATH_MAX];   /**< Folder currently listed in the image picker. */
+    char job_file[PATH_MAX];     /**< Selected .plotjob file path for multi-stage sessions. */
+    char pass_spec[64];          /**< Specific pass selector when PASS_SELECT_SPECIFIC is chosen. */
+    char browse_dir[PATH_MAX];   /**< Folder currently listed in the image/job picker. */
     int has_previous;            /**< Non-zero after a job is configured so previous answers act as defaults. */
     cli_args_t args;             /**< Populated argument struct referencing the buffers above. */
 } wizard_session_t;

@@ -94,8 +94,8 @@ assert_contains "$out" "without arguments for the guided setup" "cli_unknown_fla
 echo "[PASS] cli_unknown_flag"
 PASS_COUNT=$((PASS_COUNT + 1))
 
-# 4. Wizard preview flow
-out="$(printf '2\n%s\n3\n%s\n\n\n4\n' "$TEST_IMG" "$TMPDIR/wiz.png" | "$PLOTTER")"
+# 4. Wizard preview flow (Menu 3 = Preview only, Menu 5 = Quit)
+out="$(printf '3\n%s\n3\n%s\n\n\n5\n' "$TEST_IMG" "$TMPDIR/wiz.png" | "$PLOTTER")"
 assert_contains "$out" "DRY-RUN SUMMARY" "wizard_preview_flow"
 assert_contains "$out" "Goodbye!" "wizard_preview_flow"
 if [[ ! -s "$TMPDIR/wiz.png" ]]; then
@@ -106,20 +106,20 @@ echo "[PASS] wizard_preview_flow"
 PASS_COUNT=$((PASS_COUNT + 1))
 
 # 5. Wizard EOF handling
-out="$(printf '2\n' | "$PLOTTER")"
+out="$(printf '3\n' | "$PLOTTER")"
 assert_contains "$out" "Goodbye!" "wizard_eof_clean_exit"
 echo "[PASS] wizard_eof_clean_exit"
 PASS_COUNT=$((PASS_COUNT + 1))
 
 # 6. Wizard invalid inputs and 'q' cancel
-out="$(printf '9\n2\nnope.png\nq\n4\n' | "$PLOTTER")"
+out="$(printf '9\n3\nnope.png\nq\n5\n' | "$PLOTTER")"
 assert_contains "$out" "File not found" "wizard_invalid_and_cancel"
 assert_contains "$out" "Cancelled" "wizard_invalid_and_cancel"
 echo "[PASS] wizard_invalid_and_cancel"
 PASS_COUNT=$((PASS_COUNT + 1))
 
 # 7. Wizard plot validation (port check, Z-offset bounds + comma decimal, cancel before start)
-out="$(printf '1\n%s\n\n/dev/does_not_exist\n/dev/null\n5\n-0,1\n\n\nn\n2\n4\n' "$TEST_IMG" | "$PLOTTER")"
+out="$(printf '1\n%s\n\n/dev/does_not_exist\n/dev/null\n5\n-0,1\n\n\nn\n2\n5\n' "$TEST_IMG" | "$PLOTTER")"
 assert_contains "$out" "Port not found" "wizard_plot_validation"
 assert_contains "$out" "Safety limit" "wizard_plot_validation"
 assert_contains "$out" "Pen Pressure   : -0.10 mm" "wizard_plot_validation"
@@ -128,13 +128,75 @@ echo "[PASS] wizard_plot_validation"
 PASS_COUNT=$((PASS_COUNT + 1))
 
 # 8. Wizard folder browsing via -i flag
-out="$(printf '2\n%s\n1\n\n%s\n\n\n4\n' "$TMPDIR" "$TMPDIR/wiz2.png" | "$PLOTTER" -i)"
+out="$(printf '3\n%s\n1\n\n%s\n\n\n5\n' "$TMPDIR" "$TMPDIR/wiz2.png" | "$PLOTTER" -i)"
 assert_contains "$out" "Browsing folder" "wizard_folder_browsing"
 if [[ ! -s "$TMPDIR/wiz2.png" ]]; then
     echo "[FAIL] wizard_folder_browsing: $TMPDIR/wiz2.png not created or empty" >&2
     exit 1
 fi
 echo "[PASS] wizard_folder_browsing"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# 9. CLI --resume --dry-run status display
+JOB_FILE="$TMPDIR/sample.plotjob"
+cat > "$JOB_FILE" <<EOF
+version=1
+image_path=$TEST_IMG
+serial_port=/dev/null
+color_mode=rgbk
+z_offset=-0.1000
+target_width=16
+target_height=16
+pass_count=4
+pass_status_0=1
+pass_status_1=0
+pass_status_2=0
+pass_status_3=0
+completed_dots=64
+completed_seconds=25.000
+mesh_enabled=1
+mesh_x_min=62.0000
+mesh_x_max=77.0000
+mesh_y_min=30.0000
+mesh_y_max=45.0000
+mesh_z_pen_ref=10.0000
+mesh_delta_fl=-0.0500
+mesh_delta_fr=0.0500
+mesh_delta_br=0.0200
+mesh_delta_bl=-0.0200
+mesh_min_delta=-0.0500
+mesh_max_delta=0.0500
+EOF
+
+out="$("$PLOTTER" --resume "$JOB_FILE" --dry-run --preview "$TMPDIR/resume.png")"
+assert_contains "$out" "[DONE]" "cli_resume_dry_run"
+assert_contains "$out" "[NEXT]" "cli_resume_dry_run"
+assert_contains "$out" "[PENDING]" "cli_resume_dry_run"
+assert_contains "$out" "DRY-RUN SUMMARY" "cli_resume_dry_run"
+if [[ ! -s "$TMPDIR/resume.png" ]]; then
+    echo "[FAIL] cli_resume_dry_run: $TMPDIR/resume.png not created or empty" >&2
+    exit 1
+fi
+echo "[PASS] cli_resume_dry_run"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# 10. Wizard resume flow (Menu 2)
+out="$(printf '2\n%s\n1\n/dev/null\n-0,15\ny\n1\nn\n2\n5\n' "$JOB_FILE" | "$PLOTTER")"
+assert_contains "$out" "MULTI-STAGE JOB STATUS" "wizard_resume_flow"
+assert_contains "$out" "RESUME JOB SUMMARY" "wizard_resume_flow"
+assert_contains "$out" "Next pass only (Pass 2: GREEN)" "wizard_resume_flow"
+assert_contains "$out" "2-point paper hover check" "wizard_resume_flow"
+assert_contains "$out" "Full 5-point interactive" "wizard_resume_flow"
+assert_contains "$out" "Cancelled" "wizard_resume_flow"
+echo "[PASS] wizard_resume_flow"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# 11. Wizard staged multi-color setup (Menu 1 -> CMYK -> Multi-stage)
+out="$(printf '1\n%s\n4\n2\n%s\n/dev/null\n-0,1\n\n\nn\n2\n5\n' "$TEST_IMG" "$TMPDIR/staged.plotjob" | "$PLOTTER")"
+assert_contains "$out" "Multi-stage (save & ask after each color)" "wizard_staged_plot_setup"
+assert_contains "$out" "$TMPDIR/staged.plotjob" "wizard_staged_plot_setup"
+assert_contains "$out" "Cancelled" "wizard_staged_plot_setup"
+echo "[PASS] wizard_staged_plot_setup"
 PASS_COUNT=$((PASS_COUNT + 1))
 
 echo ""

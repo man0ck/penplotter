@@ -2,12 +2,31 @@
 #define PENPLOTTER_UI_H
 
 #include "color.h"
+#include "job_state.h"
 #include "leveling.h"
 
 /**
  * @file ui.h
  * @brief Command-line parsing, interactive keyboard jogging, beginner-friendly prompts, and ETA UI.
  */
+
+/**
+ * @brief Z-axis leveling strategy for a plotting session.
+ */
+typedef enum {
+    LEVELING_MODE_FULL_5POINT = 0, /**< Full 4-corner + center 5-point paper leveling. */
+    LEVELING_MODE_CENTER_ONLY,     /**< Quick 1-point center touch-off reusing saved 5-point bed shape. */
+    LEVELING_MODE_SKIP             /**< Skip leveling and plot on flat VIRTUAL_ZERO_PLANE_Z. */
+} leveling_mode_t;
+
+/**
+ * @brief Pass selection mode for single-pass or multi-stage plotting.
+ */
+typedef enum {
+    PASS_SELECT_ALL = 0,  /**< Plot all remaining non-empty color passes. */
+    PASS_SELECT_NEXT,     /**< Plot only the next pending pass from a saved job. */
+    PASS_SELECT_SPECIFIC  /**< Plot one specific pass chosen by number or pen color. */
+} pass_select_mode_t;
 
 /**
  * @brief Validated command-line parameters for a plotting or dry-run session.
@@ -20,10 +39,22 @@ typedef struct {
     int dry_run;
     const char *preview_path;
     int skip_leveling;
+    const char *job_file;
+    int resume_job;
+    int has_z_offset_override;
+    int has_port_override;
+    pass_select_mode_t pass_select;
+    int target_pass_index;
+    const char *pass_spec;
+    leveling_mode_t leveling_mode;
+    int run_alignment_check;
+    int alignment_explicit;
+    int leveling_explicit;
+    int interactive_stage_pause;
 } cli_args_t;
 
 /**
- * @brief Normalized keyboard actions for interactive Z-axis paper leveling.
+ * @brief Normalized keyboard actions for interactive Z-axis paper leveling and XY alignment.
  */
 typedef enum {
     JOG_KEY_NONE = 0,
@@ -34,7 +65,9 @@ typedef enum {
     JOG_KEY_STEP_FINE,
     JOG_KEY_STEP_ULTRAFINE,
     JOG_KEY_CONFIRM,
-    JOG_KEY_ABORT
+    JOG_KEY_ABORT,
+    JOG_KEY_LIFT_TOGGLE,
+    JOG_KEY_REPEAT
 } jog_key_t;
 
 /**
@@ -173,5 +206,66 @@ void ui_print_progress(const progress_state_t *state);
  * @param elapsed_seconds Total active plotting time in seconds.
  */
 void ui_print_job_complete(int total_dots, double elapsed_seconds);
+
+/**
+ * @brief Prints per-pass completion status ([DONE], [NEXT], [PENDING], [EMPTY]) for a saved job.
+ *
+ * @param plan  Computed color separation plan.
+ * @param state Saved job state.
+ */
+void ui_print_job_status(const color_plan_t *plan, const job_state_t *state);
+
+/**
+ * @brief Prints plain-language instructions and controls for 2-point paper XY alignment check.
+ */
+void ui_print_alignment_intro(void);
+
+/**
+ * @brief Announces arrival at an XY alignment reference point.
+ *
+ * @param point_index  1-based point index (1 or 2).
+ * @param total_points Total alignment points (2).
+ * @param label        Human-readable point label.
+ * @param phys_x       Physical printer X coordinate (mm).
+ * @param phys_y       Physical printer Y coordinate (mm).
+ */
+void ui_print_alignment_point_header(int point_index,
+                                     int total_points,
+                                     const char *label,
+                                     float phys_x,
+                                     float phys_y);
+
+/**
+ * @brief Renders the live single-line hover status bar during 2-point paper XY alignment.
+ *
+ * @param current_z Current Z coordinate in millimeters.
+ * @param step_mm   Currently selected Z step increment in millimeters.
+ * @param is_lifted Non-zero when pen is raised to SAFE_TRAVEL_Z for paper repositioning.
+ * @param hit_limit Non-zero if a safety Z limit prevented further movement.
+ */
+void ui_print_alignment_status(float current_z, float step_mm, int is_lifted, int hit_limit);
+
+/**
+ * @brief Asks whether to continue immediately with the next pass or stop & save for later.
+ *
+ * @param finished_pen     Pen color that just finished plotting.
+ * @param next_pen         Next pending pen color.
+ * @param remaining_passes Number of remaining pending passes.
+ * @return int             1 to continue now, 0 to stop & save for later.
+ */
+int ui_prompt_stage_continue(pen_color_t finished_pen, pen_color_t next_pen, int remaining_passes);
+
+/**
+ * @brief Prints overnight pause instructions and resume commands after a partial multi-stage run.
+ *
+ * @param job_file         Path to the saved .plotjob file (may be NULL).
+ * @param finished_pen     Last pen plotted in this session.
+ * @param next_pen         Next pending pen color to plot on resume.
+ * @param remaining_passes Number of remaining pending passes.
+ */
+void ui_print_stage_paused(const char *job_file,
+                           pen_color_t finished_pen,
+                           pen_color_t next_pen,
+                           int remaining_passes);
 
 #endif // PENPLOTTER_UI_H

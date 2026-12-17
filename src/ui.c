@@ -1,20 +1,24 @@
 #include "ui.h"
 #include "config.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <termios.h>
 #include <unistd.h>
 
 void ui_print_usage(const char *prog_name) {
     printf("========================================================================\n");
-    printf("  CNC PEN PLOTTER CONTROLLER (v2.2)\n");
+    printf("  CNC PEN PLOTTER CONTROLLER (v2.3)\n");
     printf("========================================================================\n\n");
     printf("Guided Mode (recommended for beginners):\n");
     printf("  %s   (run without arguments, or with -i / --interactive)\n\n", prog_name);
     printf("Live Plot Usage (command-line):\n");
     printf("  %s <serial_port> <image_file> <z_offset> [color_mode] [options]\n\n", prog_name);
+    printf("Resume Multi-Stage Job Usage:\n");
+    printf("  %s --resume <job_file.plotjob> [options]\n\n", prog_name);
     printf("Dry-Run / Preview Usage (no printer required):\n");
     printf("  %s --dry-run <image_file> [color_mode] [--preview <output.png|bmp>]\n\n", prog_name);
     printf("Arguments:\n");
@@ -36,14 +40,24 @@ void ui_print_usage(const char *prog_name) {
     printf("  --dry-run                Analyze image, print ETA, and save preview without printer\n");
     printf("  --preview <file.png|bmp> Save simulated pointillism preview image (default: %s)\n",
            DEFAULT_PREVIEW_PATH);
+    printf("  --job <file.plotjob>     Save multi-stage progress to a .plotjob checkpoint file\n");
+    printf("  --resume <file.plotjob>  Resume a saved multi-stage job on a later session/day\n");
+    printf("  --pass <all|next|1-4|color>\n");
+    printf("                           Select which pass(es) to plot (default: all, or next on resume)\n");
+    printf("  --port <serial_port>     Override saved serial port (for --resume)\n");
+    printf("  --z-offset <mm>          Override saved Z pressure offset (for --resume)\n");
+    printf("  --align / --no-align     Enable or skip 2-point paper XY alignment check (on by default on resume)\n");
+    printf("  --relevel                Force full 5-point paper leveling (default on resume)\n");
+    printf("  --center-touch           Quick 1-point center touch-off using saved 5-point bed shape\n");
     printf("  --no-leveling            Skip interactive 5-point paper leveling (flat Z=%.1f mm)\n",
            VIRTUAL_ZERO_PLANE_Z);
     printf("  -h, --help               Show this help message\n\n");
     printf("Examples:\n");
     printf("  %s\n", prog_name);
     printf("  %s --dry-run artwork.png rgbk --preview check.png\n", prog_name);
-    printf("  %s /dev/ttyUSB0 artwork.png -0.10\n", prog_name);
-    printf("  %s /dev/ttyUSB0 artwork.png -0.10 rgbk --preview check.png\n", prog_name);
+    printf("  %s /dev/ttyUSB0 poster.png -0.10 cmyk --job poster.plotjob --pass 1\n", prog_name);
+    printf("  %s --resume poster.plotjob\n", prog_name);
+    printf("  %s --resume poster.plotjob --pass magenta --center-touch --no-align\n", prog_name);
 }
 
 static int parse_z_offset_arg(const char *str, float *out_z) {
@@ -69,6 +83,9 @@ int ui_parse_args(int argc, char *argv[], cli_args_t *out_args) {
 
     memset(out_args, 0, sizeof(*out_args));
     out_args->color_mode = COLOR_MODE_MONO;
+    out_args->pass_select = PASS_SELECT_ALL;
+    out_args->target_pass_index = -1;
+    out_args->leveling_mode = LEVELING_MODE_FULL_5POINT;
 
     const char *pos[4] = {NULL, NULL, NULL, NULL};
     int pos_count = 0;
@@ -81,12 +98,73 @@ int ui_parse_args(int argc, char *argv[], cli_args_t *out_args) {
             out_args->dry_run = 1;
         } else if (strcmp(argv[i], "--no-leveling") == 0) {
             out_args->skip_leveling = 1;
+            out_args->leveling_mode = LEVELING_MODE_SKIP;
+            out_args->leveling_explicit = 1;
+        } else if (strcmp(argv[i], "--relevel") == 0) {
+            out_args->skip_leveling = 0;
+            out_args->leveling_mode = LEVELING_MODE_FULL_5POINT;
+            out_args->leveling_explicit = 1;
+        } else if (strcmp(argv[i], "--center-touch") == 0) {
+            out_args->skip_leveling = 0;
+            out_args->leveling_mode = LEVELING_MODE_CENTER_ONLY;
+            out_args->leveling_explicit = 1;
+        } else if (strcmp(argv[i], "--align") == 0) {
+            out_args->run_alignment_check = 1;
+            out_args->alignment_explicit = 1;
+        } else if (strcmp(argv[i], "--no-align") == 0) {
+            out_args->run_alignment_check = 0;
+            out_args->alignment_explicit = 1;
         } else if (strcmp(argv[i], "--preview") == 0) {
             if (i + 1 >= argc) {
                 printf("Error: --preview requires an output file path (e.g., preview.png).\n");
                 return -1;
             }
             out_args->preview_path = argv[++i];
+        } else if (strcmp(argv[i], "--job") == 0) {
+            if (i + 1 >= argc) {
+                printf("Error: --job requires a file path (e.g., artwork.plotjob).\n");
+                return -1;
+            }
+            out_args->job_file = argv[++i];
+        } else if (strcmp(argv[i], "--resume") == 0) {
+            if (i + 1 >= argc) {
+                printf("Error: --resume requires a saved .plotjob file path.\n");
+                return -1;
+            }
+            out_args->resume_job = 1;
+            out_args->job_file = argv[++i];
+        } else if (strcmp(argv[i], "--pass") == 0) {
+            if (i + 1 >= argc) {
+                printf("Error: --pass requires a selector (all, next, 1-4, or pen color).\n");
+                return -1;
+            }
+            const char *spec = argv[++i];
+            if (strcasecmp(spec, "all") == 0) {
+                out_args->pass_select = PASS_SELECT_ALL;
+                out_args->pass_spec = NULL;
+            } else if (strcasecmp(spec, "next") == 0) {
+                out_args->pass_select = PASS_SELECT_NEXT;
+                out_args->pass_spec = NULL;
+            } else {
+                out_args->pass_select = PASS_SELECT_SPECIFIC;
+                out_args->pass_spec = spec;
+            }
+        } else if (strcmp(argv[i], "--port") == 0) {
+            if (i + 1 >= argc) {
+                printf("Error: --port requires a serial device path (e.g., /dev/ttyUSB0).\n");
+                return -1;
+            }
+            out_args->serial_port = argv[++i];
+            out_args->has_port_override = 1;
+        } else if (strcmp(argv[i], "--z-offset") == 0) {
+            if (i + 1 >= argc) {
+                printf("Error: --z-offset requires a number in mm (e.g., -0.10).\n");
+                return -1;
+            }
+            if (parse_z_offset_arg(argv[++i], &out_args->z_offset) != 0) {
+                return -1;
+            }
+            out_args->has_z_offset_override = 1;
         } else if (argv[i][0] == '-' && (argv[i][1] < '0' || argv[i][1] > '9') && argv[i][1] != '.') {
             printf("Error: Unknown option '%s'. Run '%s --help' for usage.\n", argv[i], argv[0]);
             printf("Tip: run '%s' without arguments for the guided setup.\n", argv[0]);
@@ -99,6 +177,29 @@ int ui_parse_args(int argc, char *argv[], cli_args_t *out_args) {
             }
             pos[pos_count++] = argv[i];
         }
+    }
+
+    if (out_args->resume_job) {
+        if (pos_count > 0) {
+            printf("Error: Do not pass positional arguments with --resume. Use --port or --z-offset to override saved settings.\n");
+            return -1;
+        }
+        if (out_args->pass_select == PASS_SELECT_ALL && out_args->pass_spec == NULL) {
+            int saw_pass_all = 0;
+            for (int i = 1; i + 1 < argc; i++) {
+                if (strcmp(argv[i], "--pass") == 0 && strcasecmp(argv[i + 1], "all") == 0) {
+                    saw_pass_all = 1;
+                    break;
+                }
+            }
+            if (!saw_pass_all) {
+                out_args->pass_select = PASS_SELECT_NEXT;
+            }
+        }
+        if (!out_args->alignment_explicit) {
+            out_args->run_alignment_check = 1;
+        }
+        return 0;
     }
 
     if (out_args->preview_path != NULL && pos_count <= 2) {
@@ -234,6 +335,12 @@ static jog_key_t map_char_to_jog_key(int ch) {
         case 'Q':
         case EOF:
             return JOG_KEY_ABORT;
+        case 'l':
+        case 'L':
+            return JOG_KEY_LIFT_TOGGLE;
+        case 'r':
+        case 'R':
+            return JOG_KEY_REPEAT;
         default:
             return JOG_KEY_NONE;
     }
@@ -467,5 +574,152 @@ void ui_print_job_complete(int total_dots, double elapsed_seconds) {
     printf("  The print bed moved forward (Y = %.1f mm) and the pen lifted safely.\n",
            PARK_POSITION_Y);
     printf("  You can now unclamp your last pen and remove your artwork.\n");
+    printf("========================================================================\n");
+}
+
+void ui_print_job_status(const color_plan_t *plan, const job_state_t *state) {
+    if (plan == NULL || state == NULL) {
+        return;
+    }
+
+    int next_idx = job_state_next_pending_pass(state, plan);
+    int remaining = job_state_count_remaining(state, plan);
+    int total_sec = (state->completed_seconds > 0.0) ? (int)state->completed_seconds : 0;
+
+    printf("\n--- MULTI-STAGE JOB STATUS (%s, %dx%d dots) ---\n",
+           color_mode_name(plan->mode), plan->dim.target_width, plan->dim.target_height);
+    for (int i = 0; i < plan->pass_count; i++) {
+        const char *pen_name = color_pen_name(plan->pass_order[i]);
+        int dots = plan->pass_dots[i];
+        const char *badge = "[PENDING]";
+        if (dots <= 0 || state->pass_status[i] == PASS_STATUS_EMPTY) {
+            badge = "[EMPTY]";
+        } else if (state->pass_status[i] == PASS_STATUS_DONE) {
+            badge = "[DONE]";
+        } else if (i == next_idx) {
+            badge = "[NEXT]";
+        }
+        printf("  Pass %d | %-8s : %6d dots  %s\n", i + 1, pen_name, dots, badge);
+    }
+    printf("  Progress: %d/%d dots plotted (%02d:%02d min), %d color pass(es) remaining.\n",
+           state->completed_dots, plan->total_dots,
+           total_sec / 60, total_sec % 60, remaining);
+}
+
+void ui_print_alignment_intro(void) {
+    printf("\n========================================================================\n");
+    printf("  PAPER XY ALIGNMENT CHECK (2 Reference Points)\n");
+    printf("========================================================================\n");
+    printf("  Why? Before printing the next color after powering off or re-taping,\n");
+    printf("  we verify that the paper matches the printer coordinates at 2 far points\n");
+    printf("  (checking both position AND rotation) while hovering safely above ink.\n\n");
+    printf("  How to check & adjust:\n");
+    printf("    1. Look directly over the pen tip at each reference point.\n");
+    printf("    2. Press [L] to lift the head high (Z=%.1f mm) so you can shift or\n",
+           SAFE_TRAVEL_Z);
+    printf("       rotate the paper freely, then press [L] again to lower and inspect.\n");
+    printf("    3. After adjusting at Point 2, press [R] to re-check Point 1.\n\n");
+    printf("  Keyboard Controls:\n");
+    printf("    [W] / [Up] or [S] / [Down] : Adjust hover height (closer/higher)\n");
+    printf("    [1] [2] [3] [4]            : Step size -> %.2f | %.2f | %.2f | %.2f mm\n",
+           LEVELING_STEP_COARSE, LEVELING_STEP_MEDIUM,
+           LEVELING_STEP_FINE, LEVELING_STEP_ULTRAFINE);
+    printf("    [L]                        : Lift to Z=%.1f mm / Lower back to hover\n",
+           SAFE_TRAVEL_Z);
+    printf("    [R]                        : Repeat check starting from Point 1\n");
+    printf("    [ENTER] or [SPACE]         : Alignment looks good -> confirm point\n");
+    printf("    [Q]                        : Abort safely (lifts to Z=%.1f mm)\n",
+           SAFE_TRAVEL_Z);
+    printf("========================================================================\n");
+}
+
+void ui_print_alignment_point_header(int point_index,
+                                     int total_points,
+                                     const char *label,
+                                     float phys_x,
+                                     float phys_y) {
+    printf("\n  [Align %d/%d] Hovering over %s (X=%.1f mm, Y=%.1f mm)...\n",
+           point_index, total_points, label, phys_x, phys_y);
+}
+
+void ui_print_alignment_status(float current_z, float step_mm, int is_lifted, int hit_limit) {
+    const char *state_str = is_lifted ? "LIFTED FOR PAPER MOVE" : "HOVERING";
+    const char *limit_msg = hit_limit ? " [SAFETY LIMIT]" : "";
+    printf("\r    [%s] Z = %5.2f mm | Step = %.2f mm | L=Lift, R=Repeat, ENTER=OK%s   ",
+           state_str, current_z, step_mm, limit_msg);
+    fflush(stdout);
+}
+
+int ui_prompt_stage_continue(pen_color_t finished_pen, pen_color_t next_pen, int remaining_passes) {
+    printf("\n\n========================================================================\n");
+    printf("  STAGE COMPLETE: [%s] FINISHED & SAVED\n", color_pen_name(finished_pen));
+    printf("========================================================================\n");
+    printf("  %d color pass(es) still remaining. Next color: [%s].\n",
+           remaining_passes, color_pen_name(next_pen));
+    printf("  You can continue with [%s] right now, or stop safely and resume\n",
+           color_pen_name(next_pen));
+    printf("  tomorrow (or anytime later) from your saved job file.\n\n");
+
+    char buf[64];
+    for (;;) {
+        printf("  Continue with [%s] now, or stop & save for later? [c=continue / s=stop, default s]: ",
+               color_pen_name(next_pen));
+        fflush(stdout);
+        if (fgets(buf, (int)sizeof(buf), stdin) == NULL) {
+            return 0;
+        }
+        size_t len = strlen(buf);
+        if (len == 0 || buf[len - 1] != '\n') {
+            int ch = 0;
+            while ((ch = getchar()) != '\n' && ch != EOF) {
+            }
+        }
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                           isspace((unsigned char)buf[len - 1]))) {
+            buf[--len] = '\0';
+        }
+        size_t start = 0;
+        while (buf[start] != '\0' && isspace((unsigned char)buf[start])) {
+            start++;
+        }
+        const char *ans = buf + start;
+        if (ans[0] == '\0' || strcasecmp(ans, "s") == 0 || strcasecmp(ans, "stop") == 0 ||
+            strcasecmp(ans, "n") == 0 || strcasecmp(ans, "no") == 0) {
+            return 0;
+        }
+        if (strcasecmp(ans, "c") == 0 || strcasecmp(ans, "continue") == 0 ||
+            strcasecmp(ans, "y") == 0 || strcasecmp(ans, "yes") == 0) {
+            return 1;
+        }
+        printf("  Please enter 'c' (continue now) or 's' (stop and save for later).\n");
+    }
+}
+
+void ui_print_stage_paused(const char *job_file,
+                           pen_color_t finished_pen,
+                           pen_color_t next_pen,
+                           int remaining_passes) {
+    printf("\n\n========================================================================\n");
+    printf("  MULTI-STAGE JOB PAUSED SAFELY (%d pass(es) remaining)\n", remaining_passes);
+    printf("========================================================================\n");
+    if (finished_pen != PEN_NONE) {
+        printf("  Finished color : [%s]\n", color_pen_name(finished_pen));
+    }
+    if (next_pen != PEN_NONE) {
+        printf("  Next color     : [%s]\n", color_pen_name(next_pen));
+    }
+    if (job_file != NULL && job_file[0] != '\0') {
+        printf("  Saved progress : %s\n", job_file);
+    }
+    printf("\n  Before turning off the printer:\n");
+    printf("    1. Unclamp the [%s] pen and put its cap back on so it does not dry.\n",
+           color_pen_name(finished_pen));
+    printf("    2. Leave the paper taped flat on the bed if possible (or mark a corner\n");
+    printf("       reference before removing it).\n");
+    printf("\n  To continue later:\n");
+    printf("    - Guided mode : ./plotter  ->  '2) Resume a saved multi-stage job'\n");
+    if (job_file != NULL && job_file[0] != '\0') {
+        printf("    - Direct CLI  : ./plotter --resume %s\n", job_file);
+    }
     printf("========================================================================\n");
 }
