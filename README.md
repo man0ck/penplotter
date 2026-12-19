@@ -21,6 +21,7 @@
 A lightweight, modular, POSIX-compliant C application that converts images into pointillism G-code and streams it directly to a 3D printer (e.g., Creality Ender 3) via USB serial communication. It repurposes a standard FDM 3D printer into a high-precision single- or multi-color 2D pen plotter.
 
 ## Key Features
+* **Live Multi-Stage ETA Dashboard:** Continuously shows elapsed, remaining, and estimated total duration for the **current stage**, **all stages combined**, and **every individual stage**—blending theoretical kinematics with live measured plotting speed (and recording actual durations for completed stages in `.plotjob`).
 * **Multi-Stage / Multi-Day Color Plotting & Paper Re-Alignment:** Print one color pass at a time, save progress to a `.plotjob` checkpoint file, power off the printer overnight, and resume the next color on another day—complete with a safe **2-point hover XY paper alignment check** (`[L]` lift toggle to `25 mm`, `[R]` repeat) and flexible Z re-calibration (full 5-point re-leveling or quick 1-point center touch-off).
 * **Guided Interactive Mode (No Arguments Needed):** Simply run `./plotter` and follow a beginner-friendly REPL loop with plain-language explanations, auto-detected USB serial ports, an image file picker, suggested defaults, and remembered answers across repeat jobs.
 * **Preview Image & Printer-Free Dry-Run (`Preview only` / `--dry-run`):** Simulate the exact pointillism dot matrix and color separation into a crisp PNG or BMP preview image—plus physical size, dot count, and time estimate—without connecting a printer.
@@ -228,6 +229,6 @@ If you already know your parameters or want to run from a script without interac
    * `W` / `Up Arrow` = Move UP | `S` / `Down Arrow` = Move DOWN
    * `1` = `0.50 mm` | `2` = `0.10 mm` | `3` = `0.05 mm` | `4` = `0.02 mm`
    * `ENTER` / `SPACE` = Save point & continue | `Q` = Safe abort (`Z=25.0 mm`)
-6. **Dynamic Z Plotting (`1.0 mm` Lift):** Executes the Boustrophedon dot path while dynamically interpolating the local paper height across the 4-triangle mesh and retracting `1.0 mm` above the local surface between dots.
+6. **Dynamic Z Plotting (`1.0 mm` Lift) & Live ETA Dashboard:** Executes the Boustrophedon dot path while dynamically interpolating the local paper height across the 4-triangle mesh and retracting `1.0 mm` above the local surface between dots. An in-place multi-line dashboard continuously updates elapsed, remaining, and estimated total time for the current stage, all stages combined, and each individual stage.
 7. **Multi-Color Pen Swaps *(when multiple passes are active)*:** Lifts to `Z=25.0 mm`, prompts removal of the finished pen, re-homes `G28`, guides clamping of the next pen, and runs a quick **1-point center touch-off** to match the new pen length while preserving the 5-point bed geometry.
 8. **Completion:** Lifts to `Z=25.0 mm`, pushes the bed forward (`Y=190.0 mm`) for easy paper removal, drains the motion buffer (`M400`), and closes the serial connection.

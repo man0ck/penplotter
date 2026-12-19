@@ -27,6 +27,18 @@ typedef struct {
 int serial_open(serial_conn_t *conn, const char *port_name, const char *log_path);
 
 /**
+ * @brief Drains any pending boot banners or stale bytes from the serial RX buffer.
+ *
+ * Reads until the line stays idle for idle_timeout_ms and logs discarded lines to
+ * conn->logfile (if open) with an "RX (boot/flush): " prefix.
+ *
+ * @param conn            Pointer to an active serial connection.
+ * @param idle_timeout_ms Idle timeout in milliseconds before returning.
+ * @return int            Total number of bytes drained (>= 0), or -1 on error.
+ */
+int serial_drain_rx(serial_conn_t *conn, int idle_timeout_ms);
+
+/**
  * @brief Transmits a single G-code command and blocks synchronously until Marlin replies "ok\n".
  *
  * @param conn Pointer to an active serial connection.

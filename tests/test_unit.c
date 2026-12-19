@@ -7,6 +7,7 @@
 #include "leveling.h"
 #include "plotter.h"
 #include "preview.h"
+#include "serial.h"
 #include "ui.h"
 #include "wizard.h"
 
@@ -14,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 /* --- Helpers for synthetic RGBA images --- */
 
@@ -501,6 +504,7 @@ static void test_job_state_save_load_roundtrip(void) {
     job_state_t state;
     job_state_init(&state, "artwork/painting.png", "/dev/ttyUSB0", -0.15f, &plan);
     state.pass_status[0] = PASS_STATUS_DONE;
+    state.pass_seconds[0] = 12.5;
     state.completed_dots = 4;
     state.completed_seconds = 12.5;
     leveling_set_points(&state.mesh, 9.8f, 10.2f, 10.1f, 9.9f, 10.0f);
@@ -521,6 +525,8 @@ static void test_job_state_save_load_roundtrip(void) {
     ASSERT_EQ_INT(PASS_STATUS_PENDING, loaded.pass_status[1]);
     ASSERT_EQ_INT(PASS_STATUS_PENDING, loaded.pass_status[2]);
     ASSERT_EQ_INT(PASS_STATUS_PENDING, loaded.pass_status[3]);
+    ASSERT_NEAR(12.5, loaded.pass_seconds[0], 1e-3);
+    ASSERT_NEAR(0.0, loaded.pass_seconds[1], 1e-3);
     ASSERT_EQ_INT(4, loaded.completed_dots);
     ASSERT_NEAR(12.5, loaded.completed_seconds, 1e-3);
     ASSERT_EQ_INT(1, loaded.mesh.enabled);
@@ -675,6 +681,132 @@ static void test_ui_parse_staged_and_resume_args(void) {
     ASSERT_EQ_INT(1, args.alignment_explicit);
 }
 
+static void test_plotter_compute_approach_z(void) {
+    ASSERT_NEAR(11.00, plotter_compute_approach_z(10.00f), 1e-4);
+    ASSERT_NEAR(12.00, plotter_compute_approach_z(11.50f), 1e-4);
+    ASSERT_NEAR(12.00, plotter_compute_approach_z(12.00f), 1e-4);
+    ASSERT_NEAR(9.00,  plotter_compute_approach_z(8.00f),  1e-4);
+}
+
+static void test_serial_drain_rx_prevents_ok_desync(void) {
+    int sv[2] = {-1, -1};
+    ASSERT_EQ_INT(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+
+    serial_conn_t conn;
+    conn.fd = sv[0];
+    conn.logfile = NULL;
+
+    const char *stale = "start\necho:Marlin\nok\n";
+    ssize_t stale_len = (ssize_t)strlen(stale);
+    ASSERT_EQ_INT(stale_len, write(sv[1], stale, (size_t)stale_len));
+
+    int drained = serial_drain_rx(&conn, 50);
+    ASSERT_EQ_INT(stale_len, drained);
+    ASSERT_EQ_INT(0, serial_drain_rx(&conn, 20));
+
+    const char *fresh_ok = "ok\n";
+    ASSERT_EQ_INT((ssize_t)strlen(fresh_ok), write(sv[1], fresh_ok, strlen(fresh_ok)));
+    ASSERT_EQ_INT(0, serial_send_gcode(&conn, "G90"));
+
+    char tx_buf[16] = {0};
+    ssize_t tx_n = read(sv[1], tx_buf, sizeof(tx_buf) - 1);
+    ASSERT_EQ_INT(4, tx_n);
+    ASSERT_EQ_STR("G90\n", tx_buf);
+    ASSERT_EQ_INT(0, serial_drain_rx(&conn, 20));
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_ui_format_duration(void) {
+    char buf[32];
+
+    ui_format_duration(0, buf, sizeof(buf));
+    ASSERT_EQ_STR("00:00", buf);
+
+    ui_format_duration(-15, buf, sizeof(buf));
+    ASSERT_EQ_STR("00:00", buf);
+
+    ui_format_duration(65, buf, sizeof(buf));
+    ASSERT_EQ_STR("01:05", buf);
+
+    ui_format_duration(3599, buf, sizeof(buf));
+    ASSERT_EQ_STR("59:59", buf);
+
+    ui_format_duration(3661, buf, sizeof(buf));
+    ASSERT_EQ_STR("01:01:01", buf);
+}
+
+static void test_ui_eta_snapshot_multistage(void) {
+    double base = ui_baseline_sec_per_dot();
+    ASSERT_TRUE(base > 0.0);
+    ASSERT_NEAR(base, ui_estimate_sec_per_dot(0, 0.0), 1e-6);
+    ASSERT_NEAR(base, ui_estimate_sec_per_dot(5, 0.2), 1e-6);
+
+    /* Blend at 5 dots: 50% baseline + 50% empirical (2.0 s/dot) */
+    ASSERT_NEAR(0.5 * base + 0.5 * 2.0, ui_estimate_sec_per_dot(5, 10.0), 1e-6);
+
+    /* Pure empirical at >= 10 dots */
+    ASSERT_NEAR(2.0, ui_estimate_sec_per_dot(20, 40.0), 1e-6);
+
+    /* Multi-stage snapshot: Pass 0 DONE (actual 100s), Pass 1 ACTIVE (20/50 dots in 40s),
+       Pass 2 PENDING (30 dots), Pass 3 EMPTY (0 dots). */
+    progress_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.active_pass_index = 2;
+    st.total_active_passes = 3;
+    st.current_pen = PEN_MAGENTA;
+    st.pass_dots_done = 20;
+    st.pass_dots_total = 50;
+    st.completed_dots = 50;
+    st.job_total_dots = 130;
+    st.completed_seconds = 100.0;
+    st.current_pass_elapsed = 40.0;
+    st.current_pass_index = 1;
+    st.pass_count = 4;
+    st.pass_order[0] = PEN_YELLOW;
+    st.pass_order[1] = PEN_MAGENTA;
+    st.pass_order[2] = PEN_CYAN;
+    st.pass_order[3] = PEN_BLACK;
+    st.pass_dots[0] = 50;
+    st.pass_dots[1] = 50;
+    st.pass_dots[2] = 30;
+    st.pass_dots[3] = 0;
+    st.pass_status[0] = PASS_STATUS_DONE;
+    st.pass_status[1] = PASS_STATUS_PENDING;
+    st.pass_status[2] = PASS_STATUS_PENDING;
+    st.pass_status[3] = PASS_STATUS_EMPTY;
+    st.pass_seconds[0] = 100.0;
+
+    eta_snapshot_t eta;
+    ui_compute_eta_snapshot(&st, &eta);
+
+    /* Empirical rate: (100 + 40) / (50 + 20) = 2.0 s/dot */
+    ASSERT_NEAR(2.0, eta.sec_per_dot, 1e-6);
+    ASSERT_EQ_INT(40, eta.stage_elapsed_sec);
+    ASSERT_EQ_INT(60, eta.stage_remaining_sec);
+    ASSERT_EQ_INT(100, eta.stage_total_est_sec);
+    ASSERT_EQ_INT(eta.stage_elapsed_sec + eta.stage_remaining_sec, eta.stage_total_est_sec);
+
+    ASSERT_EQ_INT(140, eta.total_elapsed_sec);
+    ASSERT_EQ_INT(120, eta.total_remaining_sec);
+    ASSERT_EQ_INT(260, eta.total_est_sec);
+    ASSERT_EQ_INT(eta.total_elapsed_sec + eta.total_remaining_sec, eta.total_est_sec);
+
+    ASSERT_EQ_INT(100, eta.pass_est_sec[0]);
+    ASSERT_EQ_INT(0, eta.pass_remaining_sec[0]);
+    ASSERT_EQ_INT(100, eta.pass_est_sec[1]);
+    ASSERT_EQ_INT(60, eta.pass_remaining_sec[1]);
+    ASSERT_EQ_INT(60, eta.pass_est_sec[2]);
+    ASSERT_EQ_INT(60, eta.pass_remaining_sec[2]);
+    ASSERT_EQ_INT(0, eta.pass_est_sec[3]);
+    ASSERT_EQ_INT(0, eta.pass_remaining_sec[3]);
+
+    int sum_rem = eta.pass_remaining_sec[0] + eta.pass_remaining_sec[1] +
+                  eta.pass_remaining_sec[2] + eta.pass_remaining_sec[3];
+    ASSERT_EQ_INT(sum_rem, eta.total_remaining_sec);
+}
+
 int main(void) {
     printf("=== Pen Plotter Unit Tests ===\n");
 
@@ -705,6 +837,10 @@ int main(void) {
     RUN_TEST(test_job_state_pass_selection_and_default_path);
     RUN_TEST(test_plotter_find_alignment_points);
     RUN_TEST(test_ui_parse_staged_and_resume_args);
+    RUN_TEST(test_plotter_compute_approach_z);
+    RUN_TEST(test_serial_drain_rx_prevents_ok_desync);
+    RUN_TEST(test_ui_format_duration);
+    RUN_TEST(test_ui_eta_snapshot_multistage);
 
     TEST_SUMMARY();
 }

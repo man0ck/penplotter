@@ -74,18 +74,39 @@ typedef enum {
  * @brief Tracks empirical plotting timing across multiple passes while excluding manual pauses.
  */
 typedef struct {
-    int active_pass_index;       /**< 1-based index of the current active color pass. */
-    int total_active_passes;     /**< Total number of non-empty color passes. */
-    pen_color_t current_pen;     /**< Pen color currently mounted. */
-    int pass_pixel_done;         /**< Grid cells traversed in the current pass. */
-    int pass_pixel_total;        /**< Total grid cells in the target resolution. */
-    int pass_dots_done;          /**< Physical dots plotted in the current pass. */
-    int pass_dots_total;         /**< Total physical dots scheduled in the current pass. */
-    int completed_dots;          /**< Dots completed in earlier passes. */
-    int job_total_dots;          /**< Total physical dots across all passes. */
-    double completed_seconds;    /**< Active plotting seconds accumulated in earlier passes. */
-    double current_pass_elapsed; /**< Active plotting seconds elapsed in the current pass. */
+    int active_pass_index;                        /**< 1-based index of the current active color pass. */
+    int total_active_passes;                      /**< Total number of non-empty color passes. */
+    pen_color_t current_pen;                      /**< Pen color currently mounted. */
+    int pass_pixel_done;                          /**< Grid cells traversed in the current pass. */
+    int pass_pixel_total;                         /**< Total grid cells in the target resolution. */
+    int pass_dots_done;                           /**< Physical dots plotted in the current pass. */
+    int pass_dots_total;                          /**< Total physical dots scheduled in the current pass. */
+    int completed_dots;                           /**< Dots completed in earlier passes. */
+    int job_total_dots;                           /**< Total physical dots across all passes. */
+    double completed_seconds;                     /**< Active plotting seconds accumulated in earlier passes. */
+    double current_pass_elapsed;                  /**< Active plotting seconds elapsed in the current pass. */
+    int current_pass_index;                       /**< 0-based pass index into pass_order[]/pass_dots[]. */
+    int pass_count;                               /**< Number of defined passes (0 = legacy fallback). */
+    pen_color_t pass_order[MAX_COLOR_PASSES];     /**< Pen color order for each pass. */
+    int pass_dots[MAX_COLOR_PASSES];              /**< Scheduled dot counts for each pass. */
+    pass_status_t pass_status[MAX_COLOR_PASSES];  /**< Completion status for each pass. */
+    double pass_seconds[MAX_COLOR_PASSES];        /**< Actual elapsed seconds for completed passes. */
 } progress_state_t;
+
+/**
+ * @brief Computed ETA snapshot covering the active stage, all stages combined, and each stage individually.
+ */
+typedef struct {
+    double sec_per_dot;                           /**< Active blended/empirical seconds-per-dot rate. */
+    int stage_elapsed_sec;                        /**< Elapsed seconds in the current stage. */
+    int stage_remaining_sec;                      /**< Estimated remaining seconds in the current stage. */
+    int stage_total_est_sec;                      /**< Estimated total seconds for the current stage. */
+    int total_elapsed_sec;                        /**< Total elapsed seconds across completed + current stage. */
+    int total_remaining_sec;                      /**< Estimated remaining seconds across all pending/active stages. */
+    int total_est_sec;                            /**< Estimated total seconds for all stages combined. */
+    int pass_est_sec[MAX_COLOR_PASSES];           /**< Estimated (or actual if DONE) total seconds per pass. */
+    int pass_remaining_sec[MAX_COLOR_PASSES];     /**< Estimated remaining seconds per pass. */
+} eta_snapshot_t;
 
 /**
  * @brief Prints program usage instructions, flags, color modes, and examples to stdout.
@@ -123,6 +144,27 @@ void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path
  * @brief Blocks terminal execution until the operator presses [ENTER].
  */
 void ui_wait_for_enter(void);
+
+/**
+ * @brief Discards any unread keystrokes buffered in the terminal input queue.
+ *
+ * No-op when stdin is not a TTY.
+ */
+void ui_flush_input(void);
+
+/**
+ * @brief Enters persistent raw non-canonical, no-echo TTY mode for a jog session.
+ *
+ * Safe to call on non-TTYs (no-op returning 0). Always pair with ui_jog_mode_end().
+ *
+ * @return int 0 on success, -1 if tcgetattr/tcsetattr failed on a TTY.
+ */
+int ui_jog_mode_begin(void);
+
+/**
+ * @brief Restores the original TTY settings saved by ui_jog_mode_begin().
+ */
+void ui_jog_mode_end(void);
 
 /**
  * @brief Reads one interactive leveling keypress (supporting raw arrow keys on TTYs).
@@ -193,7 +235,50 @@ void ui_print_leveling_summary(const bed_mesh_t *mesh);
 void ui_prompt_pen_removal(pen_color_t finished_pen, pen_color_t next_pen);
 
 /**
- * @brief Renders a live single-line terminal progress indicator with pass and overall ETA.
+ * @brief Returns the theoretical baseline seconds per dot computed from config.h kinematics.
+ *
+ * @return double Estimated seconds per plotted dot before empirical measurements exist.
+ */
+double ui_baseline_sec_per_dot(void);
+
+/**
+ * @brief Returns a smoothed seconds-per-dot estimate blending baseline and empirical speed.
+ *
+ * Uses the theoretical baseline when dots_done <= 0 or elapsed_seconds < 0.5 s, blends
+ * linearly over dots 1..10, and switches to pure empirical speed at 10+ dots.
+ *
+ * @param dots_done       Cumulative dots plotted so far.
+ * @param elapsed_seconds Cumulative active plotting seconds elapsed so far.
+ * @return double         Estimated seconds per dot.
+ */
+double ui_estimate_sec_per_dot(int dots_done, double elapsed_seconds);
+
+/**
+ * @brief Formats a duration in seconds as MM:SS (< 1 hour) or HH:MM:SS (>= 1 hour).
+ *
+ * Negative inputs are clamped to 00:00.
+ *
+ * @param total_seconds Duration in seconds.
+ * @param out_buf       Destination buffer.
+ * @param buf_size      Size of out_buf in bytes.
+ */
+void ui_format_duration(int total_seconds, char *out_buf, size_t buf_size);
+
+/**
+ * @brief Computes consistent current-stage, total, and per-stage ETA values from progress state.
+ *
+ * @param state   Input progress snapshot.
+ * @param out_eta Output ETA snapshot structure.
+ */
+void ui_compute_eta_snapshot(const progress_state_t *state, eta_snapshot_t *out_eta);
+
+/**
+ * @brief Resets the in-place multi-line TTY progress dashboard line counter between passes.
+ */
+void ui_progress_reset(void);
+
+/**
+ * @brief Renders a live progress dashboard with current-stage, overall, and per-stage ETA.
  *
  * @param state Pointer to the current pass/job progress snapshot.
  */

@@ -2,12 +2,17 @@
 #include "config.h"
 
 #include <ctype.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <termios.h>
 #include <unistd.h>
+
+static struct termios g_saved_tty;
+static int g_raw_mode_active = 0;
+static int g_dashboard_lines_drawn = 0;
 
 void ui_print_usage(const char *prog_name) {
     printf("========================================================================\n");
@@ -255,20 +260,150 @@ int ui_parse_args(int argc, char *argv[], cli_args_t *out_args) {
     return 0;
 }
 
+double ui_baseline_sec_per_dot(void) {
+    // Approximate per-dot cycle: Z plunge/retract + dwell + short XY travel
+    double lift_roundtrip_sec = (2.0 * (double)TOOL_LIFT_HEIGHT) / ((double)FEEDRATE_Z_PLOT / 60.0);
+    double dwell_sec = (double)DOT_DWELL_MS / 1000.0;
+    return lift_roundtrip_sec + dwell_sec + 0.15;
+}
+
+double ui_estimate_sec_per_dot(int dots_done, double elapsed_seconds) {
+    double baseline = ui_baseline_sec_per_dot();
+    if (dots_done <= 0 || elapsed_seconds < 0.5) {
+        return baseline;
+    }
+    double empirical = elapsed_seconds / (double)dots_done;
+    double weight = (dots_done >= 10) ? 1.0 : ((double)dots_done / 10.0);
+    return (1.0 - weight) * baseline + weight * empirical;
+}
+
+void ui_format_duration(int total_seconds, char *out_buf, size_t buf_size) {
+    if (out_buf == NULL || buf_size == 0) {
+        return;
+    }
+    if (total_seconds < 0) {
+        total_seconds = 0;
+    }
+    int hours = total_seconds / 3600;
+    int mins = (total_seconds % 3600) / 60;
+    int secs = total_seconds % 60;
+    if (hours > 0) {
+        snprintf(out_buf, buf_size, "%02d:%02d:%02d", hours, mins, secs);
+    } else {
+        snprintf(out_buf, buf_size, "%02d:%02d", mins, secs);
+    }
+}
+
+void ui_compute_eta_snapshot(const progress_state_t *state, eta_snapshot_t *out_eta) {
+    if (state == NULL || out_eta == NULL) {
+        return;
+    }
+
+    memset(out_eta, 0, sizeof(*out_eta));
+
+    int global_dots_done = state->completed_dots + state->pass_dots_done;
+    double total_elapsed = state->completed_seconds + state->current_pass_elapsed;
+    double sec_per_dot = ui_estimate_sec_per_dot(global_dots_done, total_elapsed);
+
+    int stage_elapsed_sec = (state->current_pass_elapsed > 0.0)
+                            ? (int)(state->current_pass_elapsed + 0.5)
+                            : 0;
+    int total_elapsed_sec = (total_elapsed > 0.0)
+                            ? (int)(total_elapsed + 0.5)
+                            : 0;
+
+    out_eta->sec_per_dot = sec_per_dot;
+    out_eta->stage_elapsed_sec = stage_elapsed_sec;
+    out_eta->total_elapsed_sec = total_elapsed_sec;
+
+    int total_remaining_sec = 0;
+
+    if (state->pass_count > 0 && state->pass_count <= MAX_COLOR_PASSES) {
+        int active_found = 0;
+        for (int i = 0; i < state->pass_count; i++) {
+            if (i == state->current_pass_index) {
+                int rem_dots = state->pass_dots_total - state->pass_dots_done;
+                if (rem_dots < 0) {
+                    rem_dots = 0;
+                }
+                int rem_sec = (int)((double)rem_dots * sec_per_dot + 0.5);
+                out_eta->pass_remaining_sec[i] = rem_sec;
+                out_eta->pass_est_sec[i] = stage_elapsed_sec + rem_sec;
+                out_eta->stage_remaining_sec = rem_sec;
+                out_eta->stage_total_est_sec = stage_elapsed_sec + rem_sec;
+                total_remaining_sec += rem_sec;
+                active_found = 1;
+            } else if (state->pass_status[i] == PASS_STATUS_DONE) {
+                out_eta->pass_remaining_sec[i] = 0;
+                out_eta->pass_est_sec[i] = (state->pass_seconds[i] > 0.0)
+                                           ? (int)(state->pass_seconds[i] + 0.5)
+                                           : (int)((double)state->pass_dots[i] * sec_per_dot + 0.5);
+            } else if (state->pass_status[i] == PASS_STATUS_EMPTY || state->pass_dots[i] <= 0) {
+                out_eta->pass_remaining_sec[i] = 0;
+                out_eta->pass_est_sec[i] = 0;
+            } else {
+                int est_sec = (int)((double)state->pass_dots[i] * sec_per_dot + 0.5);
+                out_eta->pass_remaining_sec[i] = est_sec;
+                out_eta->pass_est_sec[i] = est_sec;
+                total_remaining_sec += est_sec;
+            }
+        }
+        if (!active_found) {
+            int rem_pass_dots = state->pass_dots_total - state->pass_dots_done;
+            if (rem_pass_dots < 0) {
+                rem_pass_dots = 0;
+            }
+            out_eta->stage_remaining_sec = (int)((double)rem_pass_dots * sec_per_dot + 0.5);
+            out_eta->stage_total_est_sec = stage_elapsed_sec + out_eta->stage_remaining_sec;
+        }
+    } else {
+        int rem_pass_dots = state->pass_dots_total - state->pass_dots_done;
+        int rem_total_dots = state->job_total_dots - global_dots_done;
+        if (rem_pass_dots < 0) {
+            rem_pass_dots = 0;
+        }
+        if (rem_total_dots < 0) {
+            rem_total_dots = 0;
+        }
+        out_eta->stage_remaining_sec = (int)((double)rem_pass_dots * sec_per_dot + 0.5);
+        out_eta->stage_total_est_sec = stage_elapsed_sec + out_eta->stage_remaining_sec;
+        total_remaining_sec = (int)((double)rem_total_dots * sec_per_dot + 0.5);
+    }
+
+    out_eta->total_remaining_sec = total_remaining_sec;
+    out_eta->total_est_sec = total_elapsed_sec + total_remaining_sec;
+}
+
+void ui_progress_reset(void) {
+    g_dashboard_lines_drawn = 0;
+}
+
 void ui_print_color_plan(const color_plan_t *plan) {
     if (plan == NULL) {
         return;
     }
 
+    double sec_per_dot = ui_baseline_sec_per_dot();
+    int total_est_sec = (int)((double)plan->total_dots * sec_per_dot + 0.5);
+    char dur_buf[32];
+
     printf("\n--- COLOR CHANNEL ANALYSIS (Mode: %s) ---\n", color_mode_name(plan->mode));
     for (int i = 0; i < plan->pass_count; i++) {
         const char *pen_name = color_pen_name(plan->pass_order[i]);
         int dots = plan->pass_dots[i];
-        const char *status = (dots > 0) ? "active" : "empty - will skip";
-        printf("  Pass %d | %-8s : %6d dots (%s)\n", i + 1, pen_name, dots, status);
+        if (dots > 0) {
+            int est_sec = (int)((double)dots * sec_per_dot + 0.5);
+            ui_format_duration(est_sec, dur_buf, sizeof(dur_buf));
+            printf("  Pass %d | %-8s : %6d dots (active, est. ~%s)\n",
+                   i + 1, pen_name, dots, dur_buf);
+        } else {
+            printf("  Pass %d | %-8s : %6d dots (empty - will skip)\n",
+                   i + 1, pen_name, dots);
+        }
     }
-    printf("  Total  | %6d printable dots across %d active pen pass(es).\n",
-           plan->total_dots, plan->active_passes);
+    ui_format_duration(total_est_sec, dur_buf, sizeof(dur_buf));
+    printf("  Total  | %6d printable dots across %d active pen pass(es) (est. ~%s).\n",
+           plan->total_dots, plan->active_passes, dur_buf);
 }
 
 void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path) {
@@ -278,12 +413,10 @@ void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path
 
     float width_mm = (float)plan->dim.target_width * DOT_PITCH_MM;
     float height_mm = (float)plan->dim.target_height * DOT_PITCH_MM;
-
-    // Approximate per-dot cycle: Z plunge/retract + dwell + short XY travel
-    double lift_roundtrip_sec = (2.0 * (double)TOOL_LIFT_HEIGHT) / ((double)FEEDRATE_Z_PLOT / 60.0);
-    double dwell_sec = (double)DOT_DWELL_MS / 1000.0;
-    double est_sec_per_dot = lift_roundtrip_sec + dwell_sec + 0.15;
-    int est_total_sec = (int)((double)plan->total_dots * est_sec_per_dot);
+    double est_sec_per_dot = ui_baseline_sec_per_dot();
+    int est_total_sec = (int)((double)plan->total_dots * est_sec_per_dot + 0.5);
+    char dur_buf[32];
+    ui_format_duration(est_total_sec, dur_buf, sizeof(dur_buf));
 
     printf("\n========================================================================\n");
     printf("  DRY-RUN SUMMARY (No Printer Connected)\n");
@@ -292,8 +425,7 @@ void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path
            width_mm, height_mm, plan->dim.target_width, plan->dim.target_height, DOT_PITCH_MM);
     printf("  Active Color Passes : %d\n", plan->active_passes);
     printf("  Total Plotted Dots  : %d\n", plan->total_dots);
-    printf("  Estimated Plot Time : ~%02d:%02d min (excluding manual pen swaps)\n",
-           est_total_sec / 60, est_total_sec % 60);
+    printf("  Estimated Plot Time : ~%s (excluding manual pen swaps)\n", dur_buf);
     if (preview_path != NULL) {
         printf("  Preview Image Saved : %s\n", preview_path);
     }
@@ -346,6 +478,52 @@ static jog_key_t map_char_to_jog_key(int ch) {
     }
 }
 
+void ui_flush_input(void) {
+    if (isatty(STDIN_FILENO)) {
+        tcflush(STDIN_FILENO, TCIFLUSH);
+    }
+}
+
+int ui_jog_mode_begin(void) {
+    if (!isatty(STDIN_FILENO) || g_raw_mode_active) {
+        return 0;
+    }
+
+    if (tcgetattr(STDIN_FILENO, &g_saved_tty) != 0) {
+        return -1;
+    }
+
+    struct termios raw_tty = g_saved_tty;
+    raw_tty.c_lflag &= ~(ICANON | ECHO);
+    raw_tty.c_cc[VMIN] = 1;
+    raw_tty.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw_tty) != 0) {
+        return -1;
+    }
+
+    g_raw_mode_active = 1;
+    return 0;
+}
+
+void ui_jog_mode_end(void) {
+    if (g_raw_mode_active) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_tty);
+        g_raw_mode_active = 0;
+    }
+}
+
+static int read_tty_byte_timeout(unsigned char *out_byte, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN)) {
+        return 0;
+    }
+    return (read(STDIN_FILENO, out_byte, 1) == 1) ? 1 : 0;
+}
+
 jog_key_t ui_read_jog_key(void) {
     if (!isatty(STDIN_FILENO)) {
         int ch = getchar();
@@ -364,15 +542,19 @@ jog_key_t ui_read_jog_key(void) {
     }
 
     struct termios old_tty;
-    if (tcgetattr(STDIN_FILENO, &old_tty) != 0) {
-        return map_char_to_jog_key(getchar());
-    }
+    int restore_after_read = 0;
+    if (!g_raw_mode_active) {
+        if (tcgetattr(STDIN_FILENO, &old_tty) != 0) {
+            return map_char_to_jog_key(getchar());
+        }
 
-    struct termios raw_tty = old_tty;
-    raw_tty.c_lflag &= ~(ICANON | ECHO);
-    raw_tty.c_cc[VMIN] = 1;
-    raw_tty.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSANOW, &raw_tty);
+        struct termios raw_tty = old_tty;
+        raw_tty.c_lflag &= ~(ICANON | ECHO);
+        raw_tty.c_cc[VMIN] = 1;
+        raw_tty.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw_tty);
+        restore_after_read = 1;
+    }
 
     jog_key_t result = JOG_KEY_NONE;
     unsigned char ch = 0;
@@ -381,19 +563,32 @@ jog_key_t ui_read_jog_key(void) {
     if (n <= 0) {
         result = JOG_KEY_ABORT;
     } else if (ch == '\033') {
-        unsigned char seq[2] = {0, 0};
-        if (read(STDIN_FILENO, &seq[0], 1) == 1 && read(STDIN_FILENO, &seq[1], 1) == 1) {
-            if (seq[0] == '[' && seq[1] == 'A') {
-                result = JOG_KEY_UP;
-            } else if (seq[0] == '[' && seq[1] == 'B') {
-                result = JOG_KEY_DOWN;
+        unsigned char seq1 = 0;
+        if (read_tty_byte_timeout(&seq1, 50) && (seq1 == '[' || seq1 == 'O')) {
+            unsigned char seq2 = 0;
+            if (read_tty_byte_timeout(&seq2, 50)) {
+                /* Drain CSI parameter/intermediate bytes (0x20..0x3F) so multi-byte keys stay clean */
+                unsigned char final_byte = seq2;
+                while (seq1 == '[' && final_byte >= 0x20 && final_byte <= 0x3F) {
+                    if (!read_tty_byte_timeout(&final_byte, 50)) {
+                        final_byte = 0;
+                        break;
+                    }
+                }
+                if (final_byte == 'A') {
+                    result = JOG_KEY_UP;
+                } else if (final_byte == 'B') {
+                    result = JOG_KEY_DOWN;
+                }
             }
         }
     } else {
         result = map_char_to_jog_key((int)ch);
     }
 
-    tcsetattr(STDIN_FILENO, TCSANOW, &old_tty);
+    if (restore_after_read) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &old_tty);
+    }
     return result;
 }
 
@@ -526,40 +721,98 @@ void ui_print_progress(const progress_state_t *state) {
                   ? ((state->pass_pixel_done * 100) / state->pass_pixel_total)
                   : 100;
 
-    int pass_eta_sec = 0;
-    int total_eta_sec = 0;
-    int global_dots_done = state->completed_dots + state->pass_dots_done;
-    double total_elapsed = state->completed_seconds + state->current_pass_elapsed;
+    eta_snapshot_t eta;
+    ui_compute_eta_snapshot(state, &eta);
 
-    if (total_elapsed > 0.0 && global_dots_done > 0) {
-        double sec_per_dot = total_elapsed / (double)global_dots_done;
-        int rem_pass_dots = state->pass_dots_total - state->pass_dots_done;
-        int rem_total_dots = state->job_total_dots - global_dots_done;
+    char st_elapsed[32];
+    char st_rem[32];
+    char st_est[32];
+    char tot_elapsed[32];
+    char tot_rem[32];
+    char tot_est[32];
 
-        if (rem_pass_dots > 0) {
-            pass_eta_sec = (int)(rem_pass_dots * sec_per_dot);
+    ui_format_duration(eta.stage_elapsed_sec, st_elapsed, sizeof(st_elapsed));
+    ui_format_duration(eta.stage_remaining_sec, st_rem, sizeof(st_rem));
+    ui_format_duration(eta.stage_total_est_sec, st_est, sizeof(st_est));
+    ui_format_duration(eta.total_elapsed_sec, tot_elapsed, sizeof(tot_elapsed));
+    ui_format_duration(eta.total_remaining_sec, tot_rem, sizeof(tot_rem));
+    ui_format_duration(eta.total_est_sec, tot_est, sizeof(tot_est));
+
+    if (isatty(STDOUT_FILENO)) {
+        if (g_dashboard_lines_drawn > 0) {
+            printf("\033[%dA", g_dashboard_lines_drawn);
         }
-        if (rem_total_dots > 0) {
-            total_eta_sec = (int)(rem_total_dots * sec_per_dot);
-        }
-    }
 
-    if (state->total_active_passes <= 1) {
-        printf("\r[%s] Progress: %3d%% | ETA: %02d:%02d min   ",
-               color_pen_name(state->current_pen),
+        int lines = 0;
+        const char *cur_pen_name = color_pen_name(state->current_pen);
+
+        printf("\rStage %d/%d [%s] - %3d%% (%d/%d dots)\033[K\n",
+               state->active_pass_index,
+               state->total_active_passes,
+               cur_pen_name,
                percent,
-               pass_eta_sec / 60,
-               pass_eta_sec % 60);
+               state->pass_dots_done,
+               state->pass_dots_total);
+        lines++;
+
+        printf("  Current Stage [%-7s] : Elapsed %s | Remaining %s | Est. Total %s\033[K\n",
+               cur_pen_name, st_elapsed, st_rem, st_est);
+        lines++;
+
+        printf("  All Stages Combined     : Elapsed %s | Remaining %s | Est. Total %s\033[K\n",
+               tot_elapsed, tot_rem, tot_est);
+        lines++;
+
+        if (state->pass_count > 0 && state->pass_count <= MAX_COLOR_PASSES) {
+            for (int i = 0; i < state->pass_count; i++) {
+                const char *p_name = color_pen_name(state->pass_order[i]);
+                char p_est[32];
+                char p_rem[32];
+                ui_format_duration(eta.pass_est_sec[i], p_est, sizeof(p_est));
+                ui_format_duration(eta.pass_remaining_sec[i], p_rem, sizeof(p_rem));
+
+                if (i == state->current_pass_index) {
+                    printf("    Stage %d | %-8s : ACTIVE  (%6d dots | Rem %s / Est %s)\033[K\n",
+                           i + 1, p_name, state->pass_dots[i], p_rem, p_est);
+                } else if (state->pass_status[i] == PASS_STATUS_DONE) {
+                    if (state->pass_seconds[i] > 0.0) {
+                        printf("    Stage %d | %-8s : DONE    (%6d dots | Actual %s)\033[K\n",
+                               i + 1, p_name, state->pass_dots[i], p_est);
+                    } else {
+                        printf("    Stage %d | %-8s : DONE    (%6d dots | Est ~%s)\033[K\n",
+                               i + 1, p_name, state->pass_dots[i], p_est);
+                    }
+                } else if (state->pass_status[i] == PASS_STATUS_EMPTY || state->pass_dots[i] <= 0) {
+                    printf("    Stage %d | %-8s : EMPTY   (     0 dots)\033[K\n",
+                           i + 1, p_name);
+                } else {
+                    printf("    Stage %d | %-8s : PENDING (%6d dots | Est ~%s)\033[K\n",
+                           i + 1, p_name, state->pass_dots[i], p_est);
+                }
+                lines++;
+            }
+        }
+
+        g_dashboard_lines_drawn = lines;
     } else {
-        printf("\r[Pass %d/%d %s] %3d%% | Layer ETA: %02d:%02d | Total ETA: %02d:%02d   ",
+        printf("\r[Stage %d/%d %s] %3d%% | Stage Rem %s / Est %s | Total Rem %s / Est %s",
                state->active_pass_index,
                state->total_active_passes,
                color_pen_name(state->current_pen),
                percent,
-               pass_eta_sec / 60,
-               pass_eta_sec % 60,
-               total_eta_sec / 60,
-               total_eta_sec % 60);
+               st_rem,
+               st_est,
+               tot_rem,
+               tot_est);
+        if (state->pass_count > 0 && state->pass_count <= MAX_COLOR_PASSES) {
+            printf(" |");
+            for (int i = 0; i < state->pass_count; i++) {
+                char p_est[32];
+                ui_format_duration(eta.pass_est_sec[i], p_est, sizeof(p_est));
+                printf(" S%d:%c=%s", i + 1, color_pen_name(state->pass_order[i])[0], p_est);
+            }
+        }
+        printf("   ");
     }
     fflush(stdout);
 }
@@ -584,7 +837,13 @@ void ui_print_job_status(const color_plan_t *plan, const job_state_t *state) {
 
     int next_idx = job_state_next_pending_pass(state, plan);
     int remaining = job_state_count_remaining(state, plan);
-    int total_sec = (state->completed_seconds > 0.0) ? (int)state->completed_seconds : 0;
+    double sec_per_dot = ui_estimate_sec_per_dot(state->completed_dots, state->completed_seconds);
+
+    int total_rem_sec = 0;
+    int total_est_sec = 0;
+    char dur_buf[32];
+    char rem_buf[32];
+    char tot_buf[32];
 
     printf("\n--- MULTI-STAGE JOB STATUS (%s, %dx%d dots) ---\n",
            color_mode_name(plan->mode), plan->dim.target_width, plan->dim.target_height);
@@ -594,16 +853,40 @@ void ui_print_job_status(const color_plan_t *plan, const job_state_t *state) {
         const char *badge = "[PENDING]";
         if (dots <= 0 || state->pass_status[i] == PASS_STATUS_EMPTY) {
             badge = "[EMPTY]";
+            printf("  Pass %d | %-8s : %6d dots  %-9s\n", i + 1, pen_name, dots, badge);
         } else if (state->pass_status[i] == PASS_STATUS_DONE) {
             badge = "[DONE]";
-        } else if (i == next_idx) {
-            badge = "[NEXT]";
+            if (state->pass_seconds[i] > 0.0) {
+                int act_sec = (int)(state->pass_seconds[i] + 0.5);
+                total_est_sec += act_sec;
+                ui_format_duration(act_sec, dur_buf, sizeof(dur_buf));
+                printf("  Pass %d | %-8s : %6d dots  %-9s (actual %s)\n",
+                       i + 1, pen_name, dots, badge, dur_buf);
+            } else {
+                int est_sec = (int)((double)dots * sec_per_dot + 0.5);
+                total_est_sec += est_sec;
+                ui_format_duration(est_sec, dur_buf, sizeof(dur_buf));
+                printf("  Pass %d | %-8s : %6d dots  %-9s (est. ~%s)\n",
+                       i + 1, pen_name, dots, badge, dur_buf);
+            }
+        } else {
+            badge = (i == next_idx) ? "[NEXT]" : "[PENDING]";
+            int est_sec = (int)((double)dots * sec_per_dot + 0.5);
+            total_rem_sec += est_sec;
+            total_est_sec += est_sec;
+            ui_format_duration(est_sec, dur_buf, sizeof(dur_buf));
+            printf("  Pass %d | %-8s : %6d dots  %-9s (est. ~%s)\n",
+                   i + 1, pen_name, dots, badge, dur_buf);
         }
-        printf("  Pass %d | %-8s : %6d dots  %s\n", i + 1, pen_name, dots, badge);
     }
-    printf("  Progress: %d/%d dots plotted (%02d:%02d min), %d color pass(es) remaining.\n",
-           state->completed_dots, plan->total_dots,
-           total_sec / 60, total_sec % 60, remaining);
+    ui_format_duration((state->completed_seconds > 0.0) ? (int)(state->completed_seconds + 0.5) : 0,
+                       dur_buf, sizeof(dur_buf));
+    ui_format_duration(total_rem_sec, rem_buf, sizeof(rem_buf));
+    ui_format_duration(total_est_sec, tot_buf, sizeof(tot_buf));
+    printf("  Progress: %d/%d dots plotted (%s elapsed), %d color pass(es) remaining.\n",
+           state->completed_dots, plan->total_dots, dur_buf, remaining);
+    printf("  Estimated Remaining: ~%s | Estimated Total (all stages): ~%s\n",
+           rem_buf, tot_buf);
 }
 
 void ui_print_alignment_intro(void) {

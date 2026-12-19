@@ -1,7 +1,9 @@
 #include "serial.h"
 #include "config.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +48,7 @@ int serial_open(serial_conn_t *conn, const char *port_name, const char *log_path
     tty.c_cflag &= ~CSIZE;
     tty.c_cflag |= CS8;
     tty.c_cflag &= ~CRTSCTS;
+    tty.c_iflag &= ~(IXON | IXOFF | IXANY | ICRNL | INLCR | IGNCR | ISTRIP | BRKINT | PARMRK);
     tty.c_lflag &= ~(ICANON | ECHO | ECHOE | ISIG);
     tty.c_oflag &= ~OPOST;
     tty.c_cc[VMIN] = 1;
@@ -64,7 +67,86 @@ int serial_open(serial_conn_t *conn, const char *port_name, const char *log_path
     fflush(conn->logfile);
 
     sleep(SERIAL_BOOT_DELAY_SEC);
+    serial_drain_rx(conn, 250);
     return 0;
+}
+
+int serial_drain_rx(serial_conn_t *conn, int idle_timeout_ms) {
+    if (conn == NULL || conn->fd < 0) {
+        return -1;
+    }
+    if (idle_timeout_ms < 0) {
+        idle_timeout_ms = 0;
+    }
+
+    int total_drained = 0;
+    char line[512];
+    size_t line_pos = 0;
+
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = conn->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int prc = poll(&pfd, 1, idle_timeout_ms);
+        if (prc == 0) {
+            break;
+        }
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (!(pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+            break;
+        }
+
+        char chunk[256];
+        ssize_t n = read(conn->fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+
+        total_drained += (int)n;
+
+        if (conn->logfile != NULL) {
+            for (ssize_t i = 0; i < n; i++) {
+                char c = chunk[i];
+                if (c == '\r') {
+                    continue;
+                }
+                if (c == '\n') {
+                    line[line_pos] = '\0';
+                    fprintf(conn->logfile, "RX (boot/flush): %s\n", line);
+                    line_pos = 0;
+                } else if (line_pos < sizeof(line) - 1) {
+                    line[line_pos++] = c;
+                } else {
+                    line[line_pos] = '\0';
+                    fprintf(conn->logfile, "RX (boot/flush): %s\n", line);
+                    line_pos = 0;
+                    line[line_pos++] = c;
+                }
+            }
+            fflush(conn->logfile);
+        }
+    }
+
+    if (conn->logfile != NULL && line_pos > 0) {
+        line[line_pos] = '\0';
+        fprintf(conn->logfile, "RX (boot/flush): %s\n", line);
+        fflush(conn->logfile);
+    }
+
+    return total_drained;
 }
 
 int serial_send_gcode(serial_conn_t *conn, const char *cmd) {

@@ -136,6 +136,9 @@ int job_state_save(const char *path, const job_state_t *state) {
     for (int i = 0; i < MAX_COLOR_PASSES; i++) {
         fprintf(fp, "pass_status_%d=%d\n", i, (int)state->pass_status[i]);
     }
+    for (int i = 0; i < MAX_COLOR_PASSES; i++) {
+        fprintf(fp, "pass_seconds_%d=%.3f\n", i, state->pass_seconds[i]);
+    }
     fprintf(fp, "completed_dots=%d\n", state->completed_dots);
     fprintf(fp, "completed_seconds=%.3f\n", state->completed_seconds);
 
@@ -245,6 +248,15 @@ int job_state_load(const char *path, job_state_t *out_state) {
                 return -1;
             }
             s.pass_status[idx] = (pass_status_t)st_val;
+        } else if (strncmp(key, "pass_seconds_", 13) == 0 &&
+                   key[13] >= '0' && key[13] <= '3' && key[14] == '\0') {
+            int idx = key[13] - '0';
+            double sec_val = 0.0;
+            if (parse_double_strict(val, &sec_val) != 0 || sec_val < 0.0) {
+                fclose(fp);
+                return -1;
+            }
+            s.pass_seconds[idx] = sec_val;
         } else if (strcmp(key, "completed_dots") == 0) {
             if (parse_int_strict(val, &s.completed_dots) != 0 || s.completed_dots < 0) {
                 fclose(fp);

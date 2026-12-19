@@ -36,6 +36,7 @@ typedef struct {
     int target_height;                           /**< Scaled dot grid height. */
     int pass_count;                              /**< Total passes in the color mode. */
     pass_status_t pass_status[MAX_COLOR_PASSES]; /**< Per-pass completion status. */
+    double pass_seconds[MAX_COLOR_PASSES];       /**< Actual active plotting seconds recorded for completed passes. */
     int completed_dots;                          /**< Cumulative physical dots plotted across completed passes. */
     double completed_seconds;                    /**< Cumulative active plotting time across completed passes. */
     bed_mesh_t mesh;                             /**< Saved 5-point paper surface mesh. */

@@ -3,7 +3,9 @@
 #include "ui.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 static float clamp_z(float z, float lo, float hi) {
@@ -16,14 +18,36 @@ static float clamp_z(float z, float lo, float hi) {
     return z;
 }
 
+static float round_z_01mm(float z) {
+    return roundf(z * 100.0f) / 100.0f;
+}
+
+float plotter_compute_approach_z(float prev_z) {
+    const float z_min = VIRTUAL_ZERO_PLANE_Z - MAX_Z_OFFSET;
+    const float z_max = VIRTUAL_ZERO_PLANE_Z + MAX_Z_OFFSET;
+    return round_z_01mm(clamp_z(prev_z + LEVELING_APPROACH_OFFSET, z_min, z_max));
+}
+
 static int plotter_jog_point(serial_conn_t *conn, float start_z, float *out_calibrated_z) {
     const float z_min = VIRTUAL_ZERO_PLANE_Z - MAX_Z_OFFSET;
     const float z_max = VIRTUAL_ZERO_PLANE_Z + MAX_Z_OFFSET;
 
-    float current_z = clamp_z(start_z, z_min, z_max);
+    float current_z = round_z_01mm(clamp_z(start_z, z_min, z_max));
     float step_mm = LEVELING_STEP_MEDIUM;
     int hit_limit = 0;
 
+    // Safety net: ensure physical Z matches clamped software Z before the first keypress
+    if (fabsf(current_z - start_z) > 0.005f) {
+        if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", current_z, FEEDRATE_Z_SETUP) != 0) {
+            return -1;
+        }
+        if (serial_send_gcode(conn, "M400") != 0) {
+            return -1;
+        }
+    }
+
+    ui_flush_input();
+    ui_jog_mode_begin();
     ui_print_leveling_status(current_z, step_mm, hit_limit);
 
     while (1) {
@@ -33,7 +57,7 @@ static int plotter_jog_point(serial_conn_t *conn, float start_z, float *out_cali
 
         switch (key) {
             case JOG_KEY_UP: {
-                float next_z = current_z + step_mm;
+                float next_z = round_z_01mm(current_z + step_mm);
                 if (next_z > z_max) {
                     next_z = z_max;
                     hit_limit = 1;
@@ -45,7 +69,7 @@ static int plotter_jog_point(serial_conn_t *conn, float start_z, float *out_cali
                 break;
             }
             case JOG_KEY_DOWN: {
-                float next_z = current_z - step_mm;
+                float next_z = round_z_01mm(current_z - step_mm);
                 if (next_z < z_min) {
                     next_z = z_min;
                     hit_limit = 1;
@@ -69,10 +93,12 @@ static int plotter_jog_point(serial_conn_t *conn, float start_z, float *out_cali
                 step_mm = LEVELING_STEP_ULTRAFINE;
                 break;
             case JOG_KEY_CONFIRM:
+                ui_jog_mode_end();
                 printf("\n    Saved Z = %.2f mm.\n", current_z);
                 *out_calibrated_z = current_z;
                 return 0;
             case JOG_KEY_ABORT:
+                ui_jog_mode_end();
                 printf("\n\nLeveling aborted by user. Lifting pen to safe height (Z=%.2f mm)...\n",
                        SAFE_TRAVEL_Z);
                 serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", SAFE_TRAVEL_Z, FEEDRATE_Z_SETUP);
@@ -85,9 +111,11 @@ static int plotter_jog_point(serial_conn_t *conn, float start_z, float *out_cali
 
         if (moved) {
             if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", current_z, FEEDRATE_Z_PLOT) != 0) {
+                ui_jog_mode_end();
                 return -1;
             }
             if (serial_send_gcode(conn, "M400") != 0) {
+                ui_jog_mode_end();
                 return -1;
             }
         }
@@ -192,8 +220,8 @@ int plotter_run_5point_leveling(serial_conn_t *conn, bed_mesh_t *mesh, pen_color
     float prev_z = VIRTUAL_ZERO_PLANE_Z;
 
     for (int i = 0; i < 5; i++) {
-        float travel_z = clamp_z(prev_z + LEVELING_TRAVEL_LIFT, z_min, SAFE_TRAVEL_Z);
-        float approach_z = clamp_z(prev_z + LEVELING_APPROACH_OFFSET, z_min, SAFE_TRAVEL_Z);
+        float travel_z = round_z_01mm(clamp_z(prev_z + LEVELING_TRAVEL_LIFT, z_min, SAFE_TRAVEL_Z));
+        float approach_z = plotter_compute_approach_z(prev_z);
 
         ui_print_leveling_point_header(i + 1, 5, labels[i], probe_x[i], probe_y[i]);
 
@@ -237,8 +265,8 @@ int plotter_run_center_touch_calibration(serial_conn_t *conn, bed_mesh_t *mesh, 
     leveling_get_center(mesh, &center_x, &center_y);
 
     const float z_min = VIRTUAL_ZERO_PLANE_Z - MAX_Z_OFFSET;
-    float travel_z = clamp_z(VIRTUAL_ZERO_PLANE_Z + LEVELING_TRAVEL_LIFT, z_min, SAFE_TRAVEL_Z);
-    float approach_z = clamp_z(VIRTUAL_ZERO_PLANE_Z + LEVELING_APPROACH_OFFSET, z_min, SAFE_TRAVEL_Z);
+    float travel_z = round_z_01mm(clamp_z(VIRTUAL_ZERO_PLANE_Z + LEVELING_TRAVEL_LIFT, z_min, SAFE_TRAVEL_Z));
+    float approach_z = plotter_compute_approach_z(VIRTUAL_ZERO_PLANE_Z);
 
     ui_print_leveling_intro(0, pen);
     ui_print_leveling_point_header(1, 1, "IMAGE CENTER (Pen Touch-Off)", center_x, center_y);
@@ -300,15 +328,25 @@ int plotter_finalize_sequence(serial_conn_t *conn) {
     return 0;
 }
 
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    }
+    return (double)time(NULL);
+}
+
 static int execute_single_color_pass(serial_conn_t *conn,
                                      const color_plan_t *plan,
+                                     const job_state_t *state,
                                      const bed_mesh_t *mesh,
+                                     int pass_index,
                                      pen_color_t pen,
                                      int pass_dots_total,
-                                     int active_pass_index,
                                      float z_offset,
                                      int *io_completed_dots,
-                                     double *io_completed_seconds) {
+                                     double *io_completed_seconds,
+                                     double *out_pass_elapsed) {
     const float z_safe_min = VIRTUAL_ZERO_PLANE_Z - MAX_Z_OFFSET;
     const float z_safe_max = VIRTUAL_ZERO_PLANE_Z + MAX_Z_OFFSET;
 
@@ -318,7 +356,39 @@ static int execute_single_color_pass(serial_conn_t *conn,
     int current_pixel = 0;
     int current_dot = 0;
     float current_z = mesh->z_pen_ref + TOOL_LIFT_HEIGHT;
-    time_t pass_start = time(NULL);
+
+    int active_rank = 0;
+    for (int i = 0; i <= pass_index && i < plan->pass_count; i++) {
+        if (plan->pass_dots[i] > 0) {
+            active_rank++;
+        }
+    }
+    if (active_rank < 1) {
+        active_rank = 1;
+    }
+
+    progress_state_t progress;
+    memset(&progress, 0, sizeof(progress));
+    progress.active_pass_index = active_rank;
+    progress.total_active_passes = plan->active_passes;
+    progress.current_pen = pen;
+    progress.pass_pixel_total = total_pixels;
+    progress.pass_dots_total = pass_dots_total;
+    progress.completed_dots = *io_completed_dots;
+    progress.job_total_dots = plan->total_dots;
+    progress.completed_seconds = *io_completed_seconds;
+    progress.current_pass_index = pass_index;
+    progress.pass_count = plan->pass_count;
+    for (int i = 0; i < plan->pass_count && i < MAX_COLOR_PASSES; i++) {
+        progress.pass_order[i] = plan->pass_order[i];
+        progress.pass_dots[i] = plan->pass_dots[i];
+        progress.pass_status[i] = (state != NULL) ? state->pass_status[i] : PASS_STATUS_PENDING;
+        progress.pass_seconds[i] = (state != NULL) ? state->pass_seconds[i] : 0.0;
+    }
+
+    double pass_start = monotonic_seconds();
+    double last_draw_elapsed = -1.0;
+    ui_progress_reset();
 
     for (int target_y = 0; target_y < height; target_y++) {
         int is_even_row = (target_y % 2 == 0);
@@ -326,6 +396,7 @@ static int execute_single_color_pass(serial_conn_t *conn,
         for (int step_x = 0; step_x < width; step_x++) {
             int target_x = is_even_row ? step_x : (width - 1 - step_x);
             pen_color_t cell_pen = (pen_color_t)plan->grid[target_y * width + target_x];
+            int dot_plotted = 0;
 
             if (cell_pen == pen) {
                 float phys_x = PHYSICAL_OFFSET_X + ((float)target_x * DOT_PITCH_MM);
@@ -338,6 +409,7 @@ static int execute_single_color_pass(serial_conn_t *conn,
                 // Pre-lift before XY travel if moving uphill across a tilted bed
                 if (current_z < z_retract - 0.005f) {
                     if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", z_retract, FEEDRATE_Z_PLOT) != 0) {
+                        ui_progress_reset();
                         return -1;
                     }
                     current_z = z_retract;
@@ -345,44 +417,54 @@ static int execute_single_color_pass(serial_conn_t *conn,
 
                 if (serial_send_gcode_fmt(conn, "G1 X%.2f Y%.2f F%d",
                                           phys_x, phys_y, FEEDRATE_XY_TRAVEL) != 0) {
+                    ui_progress_reset();
                     return -1;
                 }
                 if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", z_draw, FEEDRATE_Z_PLOT) != 0) {
+                    ui_progress_reset();
                     return -1;
                 }
                 if (serial_send_gcode_fmt(conn, "G4 P%d", DOT_DWELL_MS) != 0) {
+                    ui_progress_reset();
                     return -1;
                 }
                 if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", z_retract, FEEDRATE_Z_PLOT) != 0) {
+                    ui_progress_reset();
                     return -1;
                 }
 
                 current_z = z_retract;
                 current_dot++;
+                dot_plotted = 1;
             }
 
             current_pixel++;
+            double pass_elapsed = monotonic_seconds() - pass_start;
 
-            progress_state_t progress = {
-                .active_pass_index = active_pass_index,
-                .total_active_passes = plan->active_passes,
-                .current_pen = pen,
-                .pass_pixel_done = current_pixel,
-                .pass_pixel_total = total_pixels,
-                .pass_dots_done = current_dot,
-                .pass_dots_total = pass_dots_total,
-                .completed_dots = *io_completed_dots,
-                .job_total_dots = plan->total_dots,
-                .completed_seconds = *io_completed_seconds,
-                .current_pass_elapsed = difftime(time(NULL), pass_start)
-            };
-            ui_print_progress(&progress);
+            if (dot_plotted || current_pixel == 1 || current_pixel == total_pixels ||
+                (pass_elapsed - last_draw_elapsed) >= 0.25) {
+                progress.pass_pixel_done = current_pixel;
+                progress.pass_dots_done = current_dot;
+                progress.current_pass_elapsed = pass_elapsed;
+                ui_print_progress(&progress);
+                last_draw_elapsed = pass_elapsed;
+            }
         }
     }
 
+    double total_pass_elapsed = monotonic_seconds() - pass_start;
+    ui_progress_reset();
+
     *io_completed_dots += current_dot;
-    *io_completed_seconds += difftime(time(NULL), pass_start);
-    printf("\nCompleted [%s] pass (%d dots).\n", color_pen_name(pen), current_dot);
+    *io_completed_seconds += total_pass_elapsed;
+    if (out_pass_elapsed != NULL) {
+        *out_pass_elapsed = total_pass_elapsed;
+    }
+
+    char dur_buf[32];
+    ui_format_duration((int)(total_pass_elapsed + 0.5), dur_buf, sizeof(dur_buf));
+    printf("\nCompleted [%s] pass (%d dots in %s).\n",
+           color_pen_name(pen), current_dot, dur_buf);
 
     return 0;
 }
@@ -518,12 +600,14 @@ int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts
             return -1;
         }
 
-        float current_z = default_hover_z;
-        float saved_hover_z = default_hover_z;
+        float current_z = round_z_01mm(default_hover_z);
+        float saved_hover_z = current_z;
         float step_mm = LEVELING_STEP_MEDIUM;
         int is_lifted = 0;
         int hit_limit = 0;
 
+        ui_flush_input();
+        ui_jog_mode_begin();
         ui_print_alignment_status(current_z, step_mm, is_lifted, hit_limit);
 
         for (;;) {
@@ -535,7 +619,7 @@ int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts
             switch (key) {
                 case JOG_KEY_UP:
                     if (!is_lifted) {
-                        float next_z = current_z + step_mm;
+                        float next_z = round_z_01mm(current_z + step_mm);
                         if (next_z > z_max) {
                             next_z = z_max;
                             hit_limit = 1;
@@ -548,7 +632,7 @@ int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts
                     break;
                 case JOG_KEY_DOWN:
                     if (!is_lifted) {
-                        float next_z = current_z - step_mm;
+                        float next_z = round_z_01mm(current_z - step_mm);
                         if (next_z < z_min) {
                             next_z = z_min;
                             hit_limit = 1;
@@ -584,13 +668,16 @@ int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts
                     fast_move = 1;
                     break;
                 case JOG_KEY_REPEAT:
+                    ui_jog_mode_end();
                     printf("\n    Repeating alignment check from Point 1...\n");
                     idx = -1;
                     goto next_point;
                 case JOG_KEY_CONFIRM:
+                    ui_jog_mode_end();
                     printf("\n    Alignment point %d/2 confirmed.\n", idx + 1);
                     goto next_point;
                 case JOG_KEY_ABORT:
+                    ui_jog_mode_end();
                     printf("\n\nAlignment aborted by user. Lifting pen to safe height (Z=%.2f mm)...\n",
                            SAFE_TRAVEL_Z);
                     serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", SAFE_TRAVEL_Z, FEEDRATE_Z_SETUP);
@@ -604,9 +691,11 @@ int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts
             if (moved) {
                 int feed = fast_move ? FEEDRATE_Z_SETUP : FEEDRATE_Z_PLOT;
                 if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", current_z, feed) != 0) {
+                    ui_jog_mode_end();
                     return -1;
                 }
                 if (serial_send_gcode(conn, "M400") != 0) {
+                    ui_jog_mode_end();
                     return -1;
                 }
             }
@@ -615,7 +704,7 @@ int plotter_run_paper_alignment(serial_conn_t *conn, const alignment_point_t pts
         }
 
     next_point:
-        ;
+        ui_jog_mode_end();
     }
 
     if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", SAFE_TRAVEL_Z, FEEDRATE_Z_SETUP) != 0) {
@@ -767,19 +856,23 @@ int plotter_run_staged_job(serial_conn_t *conn,
             }
         }
 
+        double pass_elapsed = 0.0;
         if (execute_single_color_pass(conn,
                                       plan,
+                                      state,
                                       &state->mesh,
+                                      p,
                                       pen,
                                       pass_dots,
-                                      s_idx + 1,
                                       opts->z_offset,
                                       &completed_dots,
-                                      &completed_seconds) != 0) {
+                                      &completed_seconds,
+                                      &pass_elapsed) != 0) {
             return -1;
         }
 
         state->pass_status[p] = PASS_STATUS_DONE;
+        state->pass_seconds[p] = pass_elapsed;
         state->completed_dots = completed_dots;
         state->completed_seconds = completed_seconds;
 

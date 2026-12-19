@@ -50,6 +50,18 @@ int plotter_home_and_calibrate_pen(serial_conn_t *conn,
                                    int active_passes);
 
 /**
+ * @brief Computes the safe, clamped leveling approach Z height for a given previous Z.
+ *
+ * Keeps the approach height within the interactive jog limits
+ * [VIRTUAL_ZERO_PLANE_Z - MAX_Z_OFFSET, VIRTUAL_ZERO_PLANE_Z + MAX_Z_OFFSET]
+ * and rounded to 0.01 mm so the first keypress moves by the exact configured step.
+ *
+ * @param prev_z Previous calibrated Z height in millimeters.
+ * @return float Clamped and rounded approach Z height in millimeters.
+ */
+float plotter_compute_approach_z(float prev_z);
+
+/**
  * @brief Runs interactive 5-point (4 corners + center) keyboard paper leveling.
  *
  * @param conn Pointer to an active serial connection.
