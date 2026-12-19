@@ -636,7 +636,8 @@ void ui_print_leveling_intro(int is_full_5point, pen_color_t pen) {
         printf("========================================================================\n");
         printf("  Why? 3D-printer beds and paper are never 100%% flat. Calibrating\n");
         printf("  the 4 corners + center allows the plotter to automatically adjust\n");
-        printf("  pen height across the whole page and safely use a fast 1.0 mm lift.\n\n");
+        printf("  pen height across the whole page and safely use a fast %.1f mm lift.\n\n",
+               TOOL_LIFT_HEIGHT);
     } else {
         printf("  STEP 3: QUICK 1-POINT PEN HEIGHT CHECK [%s PEN]\n", pen_name);
         printf("========================================================================\n");

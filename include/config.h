@@ -43,8 +43,8 @@
 /** High-clearance travel height used during homing/tool-change/parking to clear bed clips. */
 #define SAFE_TRAVEL_Z            25.0f
 
-/** Retraction height above the local paper surface between individual dots (optimized 1.0 mm lift). */
-#define TOOL_LIFT_HEIGHT         1.0f
+/** Retraction height above the local paper surface between individual dots (optimized 0.5 mm lift). */
+#define TOOL_LIFT_HEIGHT         0.5f
 
 /** Strict safety limit (+/- mm) for user-supplied Z-offset and leveling range to protect rigid pen nibs. */
 #define MAX_Z_OFFSET             2.0f

@@ -686,7 +686,7 @@ static int prompt_leveling(const wizard_session_t *s, int step, int total_steps,
     print_step_header(step, total_steps, "5-POINT PAPER LEVELING");
     printf("  Printer beds and paper are never 100%% flat. Interactive leveling checks\n");
     printf("  the 4 corners and center (~2 minutes) so every dot hits cleanly with a\n");
-    printf("  fast 1.0 mm pen lift. Recommended for all plots.\n\n");
+    printf("  fast %.1f mm pen lift. Recommended for all plots.\n\n", TOOL_LIFT_HEIGHT);
 
     int default_run = s->has_previous ? !s->args.skip_leveling : 1;
     int ans = ask_yes_no("  Run 5-point paper leveling?", default_run);
