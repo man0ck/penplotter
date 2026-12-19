@@ -39,6 +39,28 @@ int serial_open(serial_conn_t *conn, const char *port_name, const char *log_path
 int serial_drain_rx(serial_conn_t *conn, int idle_timeout_ms);
 
 /**
+ * @brief Parses X/Y maximum soft-endstop limits from a Marlin M211 response line.
+ *
+ * Example line: "echo:Soft endstops: On   Min: X0.00 Y0.00 Z0.00   Max: X220.00 Y220.00 Z250.00"
+ *
+ * @param line      Null-terminated response line from Marlin.
+ * @param out_max_x Output maximum X coordinate in millimeters.
+ * @param out_max_y Output maximum Y coordinate in millimeters.
+ * @return int      0 if both Max X and Max Y were parsed, -1 otherwise.
+ */
+int serial_parse_m211_max(const char *line, float *out_max_x, float *out_max_y);
+
+/**
+ * @brief Sends M211 to query Marlin's configured X/Y soft-endstop maximums.
+ *
+ * @param conn      Pointer to an active serial connection.
+ * @param out_max_x Output maximum X coordinate in millimeters (written if return == 1).
+ * @param out_max_y Output maximum Y coordinate in millimeters (written if return == 1).
+ * @return int      1 if limits were reported, 0 if firmware returned "ok" without Max:, -1 on error.
+ */
+int serial_query_soft_endstops(serial_conn_t *conn, float *out_max_x, float *out_max_y);
+
+/**
  * @brief Transmits a single G-code command and blocks synchronously until Marlin replies "ok\n".
  *
  * @param conn Pointer to an active serial connection.

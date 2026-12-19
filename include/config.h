@@ -8,17 +8,23 @@
 
 // --- PHYSICAL BED & TOOLHEAD GEOMETRY (mm) ---
 
+/** Printer firmware maximum X bed coordinate (standard Ender 3 Marlin soft-endstop limit, mm). */
+#define PRINTER_BED_MAX_X        220.0f
+
+/** Printer firmware maximum Y bed coordinate (standard Ender 3 Marlin soft-endstop limit, mm). */
+#define PRINTER_BED_MAX_Y        220.0f
+
 /** X-offset from printer home (0,0) to the usable paper area (compensates side-mounted pen holder). */
 #define PHYSICAL_OFFSET_X        62.0f
 
 /** Y-offset from printer home (0,0) to the usable paper area. */
 #define PHYSICAL_OFFSET_Y        30.0f
 
-/** Maximum printable width on paper in millimeters. */
-#define MAX_PRINT_WIDTH_MM       173
+/** Maximum printable width on paper in millimeters (62.0 + 157.0 = 219.0 <= 220.0 mm). */
+#define MAX_PRINT_WIDTH_MM       158
 
-/** Maximum printable height on paper in millimeters. */
-#define MAX_PRINT_HEIGHT_MM      195
+/** Maximum printable height on paper in millimeters (30.0 + 189.0 = 219.0 <= 220.0 mm). */
+#define MAX_PRINT_HEIGHT_MM      190
 
 /** X coordinate over the paper used for manual pen insertion and calibration. */
 #define TOOL_CHANGE_X            45.0f

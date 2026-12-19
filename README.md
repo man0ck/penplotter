@@ -178,7 +178,7 @@ If you already know your parameters or want to run from a script without interac
 
 ### Arguments & Options
 1. **`<serial_port>`**: Path to your printer's USB serial interface (e.g., `/dev/ttyUSB0` or `/dev/ttyACM0` on Linux; `/dev/cu.usbserial-...` on macOS). *(Ensure your Linux user is in the `dialout` group: `sudo usermod -aG dialout $USER`).*
-2. **`<image_file>`**: Input image path (`PNG`, `JPG`, `BMP`, etc.). Scaled automatically to fit within `173 x 195 mm` while preserving aspect ratio; transparent areas are composited onto white paper.
+2. **`<image_file>`**: Input image path (`PNG`, `JPG`, `BMP`, etc.). Scaled automatically to fit within `158 x 190 mm` (safe within `220 x 220 mm` Marlin soft-endstop limits with the `(62, 30)` pen offset) while preserving aspect ratio; transparent areas are composited onto white paper.
 3. **`<z_offset>`**: Fine pressure adjustment relative to the calibrated paper surface (`-2.0` to `+2.0 mm`):
    * `0.0`: Light kiss at the calibrated paper plane.
    * `-0.1` / `-0.2`: Slightly firmer dot pressure (recommended for crisp dots).
@@ -222,7 +222,7 @@ If you already know your parameters or want to run from a script without interac
 0. **Guided Setup (or Command-Line Arguments):** If launched without arguments, the assistant prompts you for the mode, image, color mode, serial port, Z pressure, leveling preference, and optional preview.
 
 1. **Pre-Scan & Optional Preview:** Scales the image, builds the color dot matrix, prints the dot count per channel, and writes the preview image if requested.
-2. **Step 1 — Pre-Flight Safety Check:** Confirms the paper is taped flat and **no pen is inserted yet** before the printer homes.
+2. **Step 1 — Firmware Bed Check (`M211`) & Pre-Flight Safety Check:** Queries Marlin's soft-endstop limits (aborting cleanly before any motion if a job would exceed `Max X/Y`), then confirms the paper is taped flat and **no pen is inserted yet** before homing.
 3. **Connection & Homing (`G28`):** Opens UART, homes X/Y/Z, disables stepper idle timeout (`M84 S0`), moves to `(X=45.0, Y=35.0)`, and lowers to `Z=10.0 mm`.
 4. **Step 2 — Insert & Clamp Pen:** Guides you through loosening the holder screws, sliding the requested pen color down until it lightly touches the paper, and tightening the screws.
 5. **Step 3 — 5-Point Precision Paper Leveling:** Moves across the 4 image corners (**Front-Left**, **Front-Right**, **Back-Right**, **Back-Left**) and the **Image Center**. At each point, use the keyboard to dial in exact paper contact:

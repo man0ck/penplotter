@@ -8,6 +8,49 @@
 #include <string.h>
 #include <time.h>
 
+_Static_assert((int)(PHYSICAL_OFFSET_X) + (MAX_PRINT_WIDTH_MM - 1) <= (int)(PRINTER_BED_MAX_X),
+               "MAX_PRINT_WIDTH_MM + PHYSICAL_OFFSET_X exceeds PRINTER_BED_MAX_X");
+_Static_assert((int)(PHYSICAL_OFFSET_Y) + (MAX_PRINT_HEIGHT_MM - 1) <= (int)(PRINTER_BED_MAX_Y),
+               "MAX_PRINT_HEIGHT_MM + PHYSICAL_OFFSET_Y exceeds PRINTER_BED_MAX_Y");
+
+int plotter_check_firmware_bounds(serial_conn_t *conn, image_dim_t dim) {
+    if (conn == NULL) {
+        return -1;
+    }
+
+    float fw_max_x = 0.0f;
+    float fw_max_y = 0.0f;
+    int rc = serial_query_soft_endstops(conn, &fw_max_x, &fw_max_y);
+    if (rc < 0) {
+        return -1;
+    }
+    if (rc == 0) {
+        printf("Note: Firmware did not report M211 soft-endstop limits; skipping runtime bounds check.\n");
+        return 0;
+    }
+
+    int max_step_x = (dim.target_width > 1) ? (dim.target_width - 1) : 0;
+    int max_step_y = (dim.target_height > 1) ? (dim.target_height - 1) : 0;
+    float req_max_x = PHYSICAL_OFFSET_X + ((float)max_step_x * DOT_PITCH_MM);
+    float req_max_y = PHYSICAL_OFFSET_Y + ((float)max_step_y * DOT_PITCH_MM);
+
+    if (req_max_x > fw_max_x + 0.05f || req_max_y > fw_max_y + 0.05f) {
+        fprintf(stderr,
+                "\nError: Job exceeds printer firmware soft-endstop limits!\n"
+                "  Job requires   : X <= %.2f mm, Y <= %.2f mm (%dx%d dots)\n"
+                "  Firmware limit : Max X = %.2f mm, Max Y = %.2f mm\n"
+                "  Aborting before motion so Marlin does not clamp rows/columns onto one line.\n"
+                "  Adjust MAX_PRINT_WIDTH_MM / MAX_PRINT_HEIGHT_MM or PHYSICAL_OFFSET_X/Y in include/config.h.\n",
+                req_max_x, req_max_y, dim.target_width, dim.target_height,
+                fw_max_x, fw_max_y);
+        return -1;
+    }
+
+    printf("Firmware bed limits verified (Max X=%.1f mm, Max Y=%.1f mm; job uses X<=%.1f mm, Y<=%.1f mm).\n",
+           fw_max_x, fw_max_y, req_max_x, req_max_y);
+    return 0;
+}
+
 static float clamp_z(float z, float lo, float hi) {
     if (z < lo) {
         return lo;
@@ -789,6 +832,10 @@ int plotter_run_staged_job(serial_conn_t *conn,
     if (scheduled_count == 0) {
         printf("Nothing to plot: no pending or selected non-empty passes remain.\n");
         return 0;
+    }
+
+    if (plotter_check_firmware_bounds(conn, plan->dim) != 0) {
+        return -1;
     }
 
     ui_prompt_preflight_check();

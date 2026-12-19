@@ -55,15 +55,17 @@ static void test_image_scaling_fits_1to1(void) {
 }
 
 static void test_image_scaling_width_limited(void) {
-    image_dim_t dim = image_calculate_scaling(346, 100);
-    ASSERT_EQ_INT(173, dim.target_width);
+    image_dim_t dim = image_calculate_scaling(MAX_PRINT_WIDTH_MM * 2, 100);
+    ASSERT_EQ_INT(MAX_PRINT_WIDTH_MM, dim.target_width);
     ASSERT_EQ_INT(50, dim.target_height);
+    ASSERT_TRUE(PHYSICAL_OFFSET_X + (float)(dim.target_width - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_X);
 }
 
 static void test_image_scaling_height_limited(void) {
-    image_dim_t dim = image_calculate_scaling(100, 390);
+    image_dim_t dim = image_calculate_scaling(100, MAX_PRINT_HEIGHT_MM * 2);
     ASSERT_EQ_INT(50, dim.target_width);
-    ASSERT_EQ_INT(195, dim.target_height);
+    ASSERT_EQ_INT(MAX_PRINT_HEIGHT_MM, dim.target_height);
+    ASSERT_TRUE(PHYSICAL_OFFSET_Y + (float)(dim.target_height - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_Y);
 }
 
 static void test_image_sample_alpha_compositing(void) {
@@ -807,6 +809,58 @@ static void test_ui_eta_snapshot_multistage(void) {
     ASSERT_EQ_INT(sum_rem, eta.total_remaining_sec);
 }
 
+static void test_serial_m211_parse_and_bounds_check(void) {
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+
+    ASSERT_EQ_INT(0, serial_parse_m211_max(
+        "echo:Soft endstops: On   Min: X0.00 Y0.00 Z0.00   Max: X220.00 Y220.00 Z250.00\n",
+        &max_x, &max_y));
+    ASSERT_NEAR(220.0f, max_x, 1e-4);
+    ASSERT_NEAR(220.0f, max_y, 1e-4);
+
+    ASSERT_EQ_INT(0, serial_parse_m211_max(
+        "echo:Soft endstops: Off  Min: X0.00 Y0.00 Z0.00  Max: X235.50 Y230.25 Z250.00\r\n",
+        &max_x, &max_y));
+    ASSERT_NEAR(235.50f, max_x, 1e-4);
+    ASSERT_NEAR(230.25f, max_y, 1e-4);
+
+    ASSERT_EQ_INT(-1, serial_parse_m211_max("echo:Unknown command: \"M211\"\n", &max_x, &max_y));
+    ASSERT_EQ_INT(-1, serial_parse_m211_max("ok\n", &max_x, &max_y));
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ_INT(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+
+    serial_conn_t conn;
+    conn.fd = sv[0];
+    conn.logfile = NULL;
+
+    const char *m211_reply =
+        "echo:Soft endstops: On   Min: X0.00 Y0.00 Z0.00   Max: X220.00 Y220.00 Z250.00\nok\n";
+    char tx_buf[16];
+
+    /* 158x190 -> X<=219, Y<=219: fits 220x220 */
+    image_dim_t fit_dim = {158, 190, 158, 190};
+    ASSERT_EQ_INT((ssize_t)strlen(m211_reply), write(sv[1], m211_reply, strlen(m211_reply)));
+    ASSERT_EQ_INT(0, plotter_check_firmware_bounds(&conn, fit_dim));
+    ASSERT_EQ_INT(5, read(sv[1], tx_buf, sizeof(tx_buf)));
+
+    /* 145x195 -> Y=224 > 220: must fail */
+    image_dim_t over_dim = {145, 195, 145, 195};
+    ASSERT_EQ_INT((ssize_t)strlen(m211_reply), write(sv[1], m211_reply, strlen(m211_reply)));
+    ASSERT_EQ_INT(-1, plotter_check_firmware_bounds(&conn, over_dim));
+    ASSERT_EQ_INT(5, read(sv[1], tx_buf, sizeof(tx_buf)));
+
+    /* Unsupported M211 -> graceful pass */
+    const char *unknown_reply = "echo:Unknown command: \"M211\"\nok\n";
+    ASSERT_EQ_INT((ssize_t)strlen(unknown_reply), write(sv[1], unknown_reply, strlen(unknown_reply)));
+    ASSERT_EQ_INT(0, plotter_check_firmware_bounds(&conn, over_dim));
+    ASSERT_EQ_INT(5, read(sv[1], tx_buf, sizeof(tx_buf)));
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     printf("=== Pen Plotter Unit Tests ===\n");
 
@@ -841,6 +895,7 @@ int main(void) {
     RUN_TEST(test_serial_drain_rx_prevents_ok_desync);
     RUN_TEST(test_ui_format_duration);
     RUN_TEST(test_ui_eta_snapshot_multistage);
+    RUN_TEST(test_serial_m211_parse_and_bounds_check);
 
     TEST_SUMMARY();
 }

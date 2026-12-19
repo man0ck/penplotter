@@ -36,6 +36,17 @@ typedef struct {
 } plotter_job_options_t;
 
 /**
+ * @brief Queries Marlin's M211 soft endstops and verifies the job fits within X/Y bed limits.
+ *
+ * Gracefully returns 0 if firmware does not report Max: limits (unsupported M211).
+ *
+ * @param conn Pointer to an active serial connection.
+ * @param dim  Target dot dimensions of the job.
+ * @return int 0 if within limits (or M211 unsupported), -1 if job exceeds limits or I/O failed.
+ */
+int plotter_check_firmware_bounds(serial_conn_t *conn, image_dim_t dim);
+
+/**
  * @brief Homes X/Y/Z axes, moves to tool-change zone, and calibrates a pen at Z=VIRTUAL_ZERO_PLANE_Z.
  *
  * @param conn              Pointer to an active serial connection.

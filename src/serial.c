@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -147,6 +148,107 @@ int serial_drain_rx(serial_conn_t *conn, int idle_timeout_ms) {
     }
 
     return total_drained;
+}
+
+int serial_parse_m211_max(const char *line, float *out_max_x, float *out_max_y) {
+    if (line == NULL || out_max_x == NULL || out_max_y == NULL) {
+        return -1;
+    }
+
+    const char *max_ptr = strstr(line, "Max:");
+    if (max_ptr == NULL) {
+        return -1;
+    }
+    max_ptr += 4;
+
+    const char *x_ptr = strchr(max_ptr, 'X');
+    const char *y_ptr = strchr(max_ptr, 'Y');
+    if (x_ptr == NULL || y_ptr == NULL) {
+        return -1;
+    }
+
+    char *end_x = NULL;
+    float max_x = strtof(x_ptr + 1, &end_x);
+    if (end_x == x_ptr + 1 || !isfinite(max_x) || max_x <= 0.0f) {
+        return -1;
+    }
+
+    char *end_y = NULL;
+    float max_y = strtof(y_ptr + 1, &end_y);
+    if (end_y == y_ptr + 1 || !isfinite(max_y) || max_y <= 0.0f) {
+        return -1;
+    }
+
+    *out_max_x = max_x;
+    *out_max_y = max_y;
+    return 0;
+}
+
+int serial_query_soft_endstops(serial_conn_t *conn, float *out_max_x, float *out_max_y) {
+    if (conn == NULL || conn->fd < 0 || out_max_x == NULL || out_max_y == NULL) {
+        return -1;
+    }
+
+    const char *cmd = "M211";
+    if (write(conn->fd, cmd, strlen(cmd)) < 0) {
+        perror("Error writing M211 command to serial port");
+        return -1;
+    }
+    if (write(conn->fd, "\n", 1) < 0) {
+        perror("Error writing newline to serial port");
+        return -1;
+    }
+
+    if (conn->logfile != NULL) {
+        fprintf(conn->logfile, "TX: %s\n", cmd);
+        fflush(conn->logfile);
+    }
+
+    char buf[512];
+    int pos = 0;
+    int found = 0;
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+
+    while (1) {
+        char c;
+        ssize_t n = read(conn->fd, &c, 1);
+
+        if (n > 0) {
+            buf[pos++] = c;
+            if (pos >= (int)sizeof(buf) - 1) {
+                fprintf(stderr, "Error: Serial RX buffer overflow\n");
+                return -1;
+            }
+
+            if (c == '\n') {
+                buf[pos] = '\0';
+                if (conn->logfile != NULL) {
+                    fprintf(conn->logfile, "RX: %s", buf);
+                    fflush(conn->logfile);
+                }
+
+                if (!found && serial_parse_m211_max(buf, &max_x, &max_y) == 0) {
+                    found = 1;
+                }
+
+                if (strncmp(buf, "ok", 2) == 0) {
+                    break;
+                }
+                pos = 0;
+            }
+        } else if (n < 0) {
+            perror("Error reading from serial port");
+            return -1;
+        }
+    }
+
+    if (found) {
+        *out_max_x = max_x;
+        *out_max_y = max_y;
+        return 1;
+    }
+    return 0;
 }
 
 int serial_send_gcode(serial_conn_t *conn, const char *cmd) {
