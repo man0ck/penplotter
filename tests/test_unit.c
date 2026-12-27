@@ -58,14 +58,59 @@ static void test_image_scaling_width_limited(void) {
     image_dim_t dim = image_calculate_scaling(MAX_PRINT_WIDTH_MM * 2, 100);
     ASSERT_EQ_INT(MAX_PRINT_WIDTH_MM, dim.target_width);
     ASSERT_EQ_INT(50, dim.target_height);
-    ASSERT_TRUE(PHYSICAL_OFFSET_X + (float)(dim.target_width - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_X);
+
+    float ox = 0.0f;
+    float oy = 0.0f;
+    image_get_print_origin(dim, &ox, &oy);
+    ASSERT_NEAR(PHYSICAL_OFFSET_X, ox, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 0.5f * (float)(MAX_PRINT_HEIGHT_MM - 50) * DOT_PITCH_MM, oy, 1e-4);
+    ASSERT_TRUE(ox + (float)(dim.target_width - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_X);
+    ASSERT_TRUE(oy + (float)(dim.target_height - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_Y);
 }
 
 static void test_image_scaling_height_limited(void) {
     image_dim_t dim = image_calculate_scaling(100, MAX_PRINT_HEIGHT_MM * 2);
     ASSERT_EQ_INT(50, dim.target_width);
     ASSERT_EQ_INT(MAX_PRINT_HEIGHT_MM, dim.target_height);
-    ASSERT_TRUE(PHYSICAL_OFFSET_Y + (float)(dim.target_height - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_Y);
+
+    float ox = 0.0f;
+    float oy = 0.0f;
+    image_get_print_origin(dim, &ox, &oy);
+    ASSERT_NEAR(PHYSICAL_OFFSET_X + 0.5f * (float)(MAX_PRINT_WIDTH_MM - 50) * DOT_PITCH_MM, ox, 1e-4);
+    ASSERT_NEAR(PHYSICAL_OFFSET_Y, oy, 1e-4);
+    ASSERT_TRUE(ox + (float)(dim.target_width - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_X);
+    ASSERT_TRUE(oy + (float)(dim.target_height - 1) * DOT_PITCH_MM <= PRINTER_BED_MAX_Y);
+}
+
+static void test_image_a5_geometry_and_centering(void) {
+    /* DIN A5 (148x210 mm) with 5 mm margin -> 138x185 mm printable inside 220x220 bed */
+    ASSERT_EQ_INT(148, PAPER_WIDTH_MM);
+    ASSERT_EQ_INT(210, PAPER_HEIGHT_MM);
+    ASSERT_NEAR(5.0f, PAPER_MARGIN_MM, 1e-5);
+    ASSERT_EQ_INT(138, MAX_PRINT_WIDTH_MM);
+    ASSERT_EQ_INT(185, MAX_PRINT_HEIGHT_MM);
+    ASSERT_NEAR(67.0f, PHYSICAL_OFFSET_X, 1e-5);
+    ASSERT_NEAR(35.0f, PHYSICAL_OFFSET_Y, 1e-5);
+
+    /* Exact A5 aspect ratio image (1480x2100) scales down cleanly to <= 138x185 */
+    image_dim_t a5_dim = image_calculate_scaling(1480, 2100);
+    ASSERT_EQ_INT(130, a5_dim.target_width);
+    ASSERT_EQ_INT(185, a5_dim.target_height);
+
+    /* Centered symmetrically inside X=67..204, Y=35..219 */
+    float ox = 0.0f;
+    float oy = 0.0f;
+    image_get_print_origin(a5_dim, &ox, &oy);
+    ASSERT_NEAR(71.0f, ox, 1e-4);
+    ASSERT_NEAR(35.0f, oy, 1e-4);
+    float max_x = ox + (float)(a5_dim.target_width - 1) * DOT_PITCH_MM;
+    float max_y = oy + (float)(a5_dim.target_height - 1) * DOT_PITCH_MM;
+    ASSERT_NEAR(200.0f, max_x, 1e-4);
+    ASSERT_NEAR(219.0f, max_y, 1e-4);
+    /* Left/right symmetry within [67, 204] */
+    ASSERT_NEAR(ox - PHYSICAL_OFFSET_X,
+                (PHYSICAL_OFFSET_X + (float)(MAX_PRINT_WIDTH_MM - 1) * DOT_PITCH_MM) - max_x,
+                1e-4);
 }
 
 static void test_image_sample_alpha_compositing(void) {
@@ -235,11 +280,15 @@ static void test_leveling_flat_fallback(void) {
     image_dim_t dim = {21, 11, 21, 11};
     leveling_init_flat(&mesh, dim);
 
+    float ox = 0.0f;
+    float oy = 0.0f;
+    image_get_print_origin(dim, &ox, &oy);
+
     ASSERT_EQ_INT(0, mesh.enabled);
-    ASSERT_NEAR(PHYSICAL_OFFSET_X, mesh.x_min, 1e-5);
-    ASSERT_NEAR(PHYSICAL_OFFSET_X + 20.0f * DOT_PITCH_MM, mesh.x_max, 1e-5);
-    ASSERT_NEAR(PHYSICAL_OFFSET_Y, mesh.y_min, 1e-5);
-    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 10.0f * DOT_PITCH_MM, mesh.y_max, 1e-5);
+    ASSERT_NEAR(ox, mesh.x_min, 1e-5);
+    ASSERT_NEAR(ox + 20.0f * DOT_PITCH_MM, mesh.x_max, 1e-5);
+    ASSERT_NEAR(oy, mesh.y_min, 1e-5);
+    ASSERT_NEAR(oy + 10.0f * DOT_PITCH_MM, mesh.y_max, 1e-5);
     ASSERT_NEAR(VIRTUAL_ZERO_PLANE_Z,
                 leveling_get_surface_z(&mesh, mesh.x_min, mesh.y_min),
                 1e-5);
@@ -617,15 +666,19 @@ static void test_plotter_find_alignment_points(void) {
     job_state_t state;
     job_state_init(&state, "dots.png", "/dev/ttyUSB0", -0.10f, &plan);
 
+    float ox = 0.0f;
+    float oy = 0.0f;
+    image_get_print_origin(dim, &ox, &oy);
+
     /* Before any pass is DONE -> corner fallback */
     alignment_point_t pts[2];
     ASSERT_EQ_INT(0, plotter_find_alignment_points(&plan, &state, pts));
     ASSERT_EQ_INT(0, pts[0].is_printed_dot);
     ASSERT_EQ_INT(0, pts[1].is_printed_dot);
-    ASSERT_NEAR(PHYSICAL_OFFSET_X, pts[0].phys_x, 1e-4);
-    ASSERT_NEAR(PHYSICAL_OFFSET_Y, pts[0].phys_y, 1e-4);
-    ASSERT_NEAR(PHYSICAL_OFFSET_X + 3.0f * DOT_PITCH_MM, pts[1].phys_x, 1e-4);
-    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 3.0f * DOT_PITCH_MM, pts[1].phys_y, 1e-4);
+    ASSERT_NEAR(ox, pts[0].phys_x, 1e-4);
+    ASSERT_NEAR(oy, pts[0].phys_y, 1e-4);
+    ASSERT_NEAR(ox + 3.0f * DOT_PITCH_MM, pts[1].phys_x, 1e-4);
+    ASSERT_NEAR(oy + 3.0f * DOT_PITCH_MM, pts[1].phys_y, 1e-4);
 
     /* Mark YELLOW (pass 0) DONE -> selects the 2 printed yellow dots */
     state.pass_status[0] = PASS_STATUS_DONE;
@@ -634,10 +687,10 @@ static void test_plotter_find_alignment_points(void) {
     ASSERT_EQ_INT(1, pts[1].is_printed_dot);
     ASSERT_EQ_INT(PEN_YELLOW, pts[0].pen);
     ASSERT_EQ_INT(PEN_YELLOW, pts[1].pen);
-    ASSERT_NEAR(PHYSICAL_OFFSET_X + 1.0f * DOT_PITCH_MM, pts[0].phys_x, 1e-4);
-    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 1.0f * DOT_PITCH_MM, pts[0].phys_y, 1e-4);
-    ASSERT_NEAR(PHYSICAL_OFFSET_X + 3.0f * DOT_PITCH_MM, pts[1].phys_x, 1e-4);
-    ASSERT_NEAR(PHYSICAL_OFFSET_Y + 3.0f * DOT_PITCH_MM, pts[1].phys_y, 1e-4);
+    ASSERT_NEAR(ox + 1.0f * DOT_PITCH_MM, pts[0].phys_x, 1e-4);
+    ASSERT_NEAR(oy + 1.0f * DOT_PITCH_MM, pts[0].phys_y, 1e-4);
+    ASSERT_NEAR(ox + 3.0f * DOT_PITCH_MM, pts[1].phys_x, 1e-4);
+    ASSERT_NEAR(oy + 3.0f * DOT_PITCH_MM, pts[1].phys_y, 1e-4);
 
     color_free_plan(&plan);
 }
@@ -839,13 +892,13 @@ static void test_serial_m211_parse_and_bounds_check(void) {
         "echo:Soft endstops: On   Min: X0.00 Y0.00 Z0.00   Max: X220.00 Y220.00 Z250.00\nok\n";
     char tx_buf[16];
 
-    /* 158x190 -> X<=219, Y<=219: fits 220x220 */
-    image_dim_t fit_dim = {158, 190, 158, 190};
+    /* 138x185 (max DIN A5 printable) -> X<=204, Y<=219: fits 220x220 */
+    image_dim_t fit_dim = {MAX_PRINT_WIDTH_MM, MAX_PRINT_HEIGHT_MM, MAX_PRINT_WIDTH_MM, MAX_PRINT_HEIGHT_MM};
     ASSERT_EQ_INT((ssize_t)strlen(m211_reply), write(sv[1], m211_reply, strlen(m211_reply)));
     ASSERT_EQ_INT(0, plotter_check_firmware_bounds(&conn, fit_dim));
     ASSERT_EQ_INT(5, read(sv[1], tx_buf, sizeof(tx_buf)));
 
-    /* 145x195 -> Y=224 > 220: must fail */
+    /* 145x195 -> Y=35+194=229 > 220: must fail */
     image_dim_t over_dim = {145, 195, 145, 195};
     ASSERT_EQ_INT((ssize_t)strlen(m211_reply), write(sv[1], m211_reply, strlen(m211_reply)));
     ASSERT_EQ_INT(-1, plotter_check_firmware_bounds(&conn, over_dim));
@@ -861,12 +914,53 @@ static void test_serial_m211_parse_and_bounds_check(void) {
     close(sv[1]);
 }
 
+static void test_plotter_z_motion_limits_and_prelift(void) {
+    /* Safe default Z-lift and pre-lift smoothing constants */
+    ASSERT_TRUE(TOOL_LIFT_HEIGHT >= 1.0f);
+    ASSERT_TRUE(PRELIFT_MIN_DELTA_MM >= 0.02f);
+
+    /* Pre-lift smoothing: suppress 0.00 mm rounding duplicates & sub-threshold micro-lifts */
+    ASSERT_EQ_INT(0, plotter_should_prelift(10.776f, 10.783f)); /* both round to 10.78 */
+    ASSERT_EQ_INT(0, plotter_should_prelift(10.75f, 10.76f));   /* +0.01 mm < 0.05 mm */
+    ASSERT_EQ_INT(0, plotter_should_prelift(10.75f, 10.79f));   /* +0.04 mm < 0.05 mm */
+    ASSERT_EQ_INT(1, plotter_should_prelift(10.75f, 10.80f));   /* +0.05 mm >= 0.05 mm */
+    ASSERT_EQ_INT(1, plotter_should_prelift(10.75f, 10.92f));   /* +0.17 mm >= 0.05 mm */
+    ASSERT_EQ_INT(0, plotter_should_prelift(10.85f, 10.70f));   /* downhill */
+
+    /* M201 / M205 G-code transmission */
+    int sv[2] = {-1, -1};
+    ASSERT_EQ_INT(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+
+    serial_conn_t conn;
+    conn.fd = sv[0];
+    conn.logfile = NULL;
+
+    const char *replies = "ok\nok\n";
+    ASSERT_EQ_INT((ssize_t)strlen(replies), write(sv[1], replies, strlen(replies)));
+    ASSERT_EQ_INT(0, plotter_apply_z_motion_limits(&conn));
+
+    char tx_buf[64] = {0};
+    ssize_t tx_n = read(sv[1], tx_buf, sizeof(tx_buf) - 1);
+    ASSERT_TRUE(tx_n > 0);
+    ASSERT_EQ_STR("M201 Z40\nM205 Z0.20\n", tx_buf);
+
+    /* Graceful handling if firmware ignores M205 with echo:Unknown command + ok */
+    const char *compat_replies = "ok\necho:Unknown command: \"M205\"\nok\n";
+    ASSERT_EQ_INT((ssize_t)strlen(compat_replies),
+                  write(sv[1], compat_replies, strlen(compat_replies)));
+    ASSERT_EQ_INT(0, plotter_apply_z_motion_limits(&conn));
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     printf("=== Pen Plotter Unit Tests ===\n");
 
     RUN_TEST(test_image_scaling_fits_1to1);
     RUN_TEST(test_image_scaling_width_limited);
     RUN_TEST(test_image_scaling_height_limited);
+    RUN_TEST(test_image_a5_geometry_and_centering);
     RUN_TEST(test_image_sample_alpha_compositing);
     RUN_TEST(test_image_load_missing_file);
 
@@ -896,6 +990,7 @@ int main(void) {
     RUN_TEST(test_ui_format_duration);
     RUN_TEST(test_ui_eta_snapshot_multistage);
     RUN_TEST(test_serial_m211_parse_and_bounds_check);
+    RUN_TEST(test_plotter_z_motion_limits_and_prelift);
 
     TEST_SUMMARY();
 }

@@ -1,20 +1,36 @@
-# Ignore compiled binaries and build artifacts
+# Compiled binaries and build artifacts
 plotter
 build/
 *.o
+*.d
 
-# Ignore runtime logs and sample images
+# Runtime logs and multi-stage job checkpoints
 plotter_log.txt
-*.png
+*.log
+*.plotjob
 
-# Ignore local non-versioned documentation
+# Sample, input, and preview images
+*.png
+*.bmp
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.tga
+*.ppm
+*.pgm
+
+# Local non-versioned documentation
 local_docs/
 
-# Ignore editor directories
-.vscode
+# OS & WSL metadata
+*:Zone.Identifier
+.DS_Store
+Thumbs.db
 
-# Ignore images
-*.jpeg
-*.jpg
-*.webp
-*.png
+# Editor & IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

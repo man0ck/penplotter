@@ -20,12 +20,15 @@ void leveling_init_flat(bed_mesh_t *mesh, image_dim_t dim) {
 
     int w_steps = (dim.target_width > 1) ? (dim.target_width - 1) : 0;
     int h_steps = (dim.target_height > 1) ? (dim.target_height - 1) : 0;
+    float origin_x = PHYSICAL_OFFSET_X;
+    float origin_y = PHYSICAL_OFFSET_Y;
+    image_get_print_origin(dim, &origin_x, &origin_y);
 
     mesh->enabled = 0;
-    mesh->x_min = PHYSICAL_OFFSET_X;
-    mesh->x_max = PHYSICAL_OFFSET_X + ((float)w_steps * DOT_PITCH_MM);
-    mesh->y_min = PHYSICAL_OFFSET_Y;
-    mesh->y_max = PHYSICAL_OFFSET_Y + ((float)h_steps * DOT_PITCH_MM);
+    mesh->x_min = origin_x;
+    mesh->x_max = origin_x + ((float)w_steps * DOT_PITCH_MM);
+    mesh->y_min = origin_y;
+    mesh->y_max = origin_y + ((float)h_steps * DOT_PITCH_MM);
     mesh->z_pen_ref = VIRTUAL_ZERO_PLANE_Z;
     mesh->delta_fl = 0.0f;
     mesh->delta_fr = 0.0f;

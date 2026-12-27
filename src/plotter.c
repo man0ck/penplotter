@@ -12,6 +12,8 @@ _Static_assert((int)(PHYSICAL_OFFSET_X) + (MAX_PRINT_WIDTH_MM - 1) <= (int)(PRIN
                "MAX_PRINT_WIDTH_MM + PHYSICAL_OFFSET_X exceeds PRINTER_BED_MAX_X");
 _Static_assert((int)(PHYSICAL_OFFSET_Y) + (MAX_PRINT_HEIGHT_MM - 1) <= (int)(PRINTER_BED_MAX_Y),
                "MAX_PRINT_HEIGHT_MM + PHYSICAL_OFFSET_Y exceeds PRINTER_BED_MAX_Y");
+_Static_assert(MAX_PRINT_WIDTH_MM + 2 * (int)(PAPER_MARGIN_MM) <= PAPER_WIDTH_MM,
+               "MAX_PRINT_WIDTH_MM + margins exceeds DIN A5 PAPER_WIDTH_MM");
 
 int plotter_check_firmware_bounds(serial_conn_t *conn, image_dim_t dim) {
     if (conn == NULL) {
@@ -31,8 +33,11 @@ int plotter_check_firmware_bounds(serial_conn_t *conn, image_dim_t dim) {
 
     int max_step_x = (dim.target_width > 1) ? (dim.target_width - 1) : 0;
     int max_step_y = (dim.target_height > 1) ? (dim.target_height - 1) : 0;
-    float req_max_x = PHYSICAL_OFFSET_X + ((float)max_step_x * DOT_PITCH_MM);
-    float req_max_y = PHYSICAL_OFFSET_Y + ((float)max_step_y * DOT_PITCH_MM);
+    float origin_x = PHYSICAL_OFFSET_X;
+    float origin_y = PHYSICAL_OFFSET_Y;
+    image_get_print_origin(dim, &origin_x, &origin_y);
+    float req_max_x = origin_x + ((float)max_step_x * DOT_PITCH_MM);
+    float req_max_y = origin_y + ((float)max_step_y * DOT_PITCH_MM);
 
     if (req_max_x > fw_max_x + 0.05f || req_max_y > fw_max_y + 0.05f) {
         fprintf(stderr,
@@ -63,6 +68,25 @@ static float clamp_z(float z, float lo, float hi) {
 
 static float round_z_01mm(float z) {
     return roundf(z * 100.0f) / 100.0f;
+}
+
+int plotter_apply_z_motion_limits(serial_conn_t *conn) {
+    if (conn == NULL) {
+        return -1;
+    }
+    if (serial_send_gcode_fmt(conn, "M201 Z%d", Z_MAX_ACCEL_MM_S2) != 0) {
+        return -1;
+    }
+    if (serial_send_gcode_fmt(conn, "M205 Z%.2f", Z_JERK_MM_S) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int plotter_should_prelift(float current_z, float target_retract_z) {
+    float cur_rounded = round_z_01mm(current_z);
+    float tgt_rounded = round_z_01mm(target_retract_z);
+    return (tgt_rounded - cur_rounded >= PRELIFT_MIN_DELTA_MM - 0.0005f) ? 1 : 0;
 }
 
 float plotter_compute_approach_z(float prev_z) {
@@ -203,6 +227,10 @@ int plotter_home_and_calibrate_pen(serial_conn_t *conn,
     }
     // Disable stepper inactivity timeout so axes hold torque during manual pen calibration
     if (serial_send_gcode(conn, "M84 S0") != 0) {
+        return -1;
+    }
+    // Apply conservative Z acceleration and jerk limits to prevent cumulative Z drift
+    if (plotter_apply_z_motion_limits(conn) != 0) {
         return -1;
     }
 
@@ -398,7 +426,10 @@ static int execute_single_color_pass(serial_conn_t *conn,
     int total_pixels = width * height;
     int current_pixel = 0;
     int current_dot = 0;
-    float current_z = mesh->z_pen_ref + TOOL_LIFT_HEIGHT;
+    float origin_x = PHYSICAL_OFFSET_X;
+    float origin_y = PHYSICAL_OFFSET_Y;
+    image_get_print_origin(plan->dim, &origin_x, &origin_y);
+    float current_z = round_z_01mm(mesh->z_pen_ref + TOOL_LIFT_HEIGHT);
 
     int active_rank = 0;
     for (int i = 0; i <= pass_index && i < plan->pass_count; i++) {
@@ -442,15 +473,15 @@ static int execute_single_color_pass(serial_conn_t *conn,
             int dot_plotted = 0;
 
             if (cell_pen == pen) {
-                float phys_x = PHYSICAL_OFFSET_X + ((float)target_x * DOT_PITCH_MM);
-                float phys_y = PHYSICAL_OFFSET_Y + ((float)(height - 1 - target_y) * DOT_PITCH_MM);
+                float phys_x = origin_x + ((float)target_x * DOT_PITCH_MM);
+                float phys_y = origin_y + ((float)(height - 1 - target_y) * DOT_PITCH_MM);
 
                 float z_surface = leveling_get_surface_z(mesh, phys_x, phys_y);
-                float z_draw = clamp_z(z_surface + z_offset, z_safe_min, z_safe_max);
-                float z_retract = z_surface + TOOL_LIFT_HEIGHT;
+                float z_draw = round_z_01mm(clamp_z(z_surface + z_offset, z_safe_min, z_safe_max));
+                float z_retract = round_z_01mm(z_surface + TOOL_LIFT_HEIGHT);
 
-                // Pre-lift before XY travel if moving uphill across a tilted bed
-                if (current_z < z_retract - 0.005f) {
+                // Pre-lift before XY travel only when moving meaningfully uphill across a tilted bed
+                if (plotter_should_prelift(current_z, z_retract)) {
                     if (serial_send_gcode_fmt(conn, "G1 Z%.2f F%d", z_retract, FEEDRATE_Z_PLOT) != 0) {
                         ui_progress_reset();
                         return -1;
@@ -586,14 +617,18 @@ int plotter_find_alignment_points(const color_plan_t *plan,
         }
     }
 
+    float origin_x = PHYSICAL_OFFSET_X;
+    float origin_y = PHYSICAL_OFFSET_Y;
+    image_get_print_origin(plan->dim, &origin_x, &origin_y);
+
     if (found_p1 && found_p2) {
-        out_pts[0].phys_x = PHYSICAL_OFFSET_X + ((float)p1_x * DOT_PITCH_MM);
-        out_pts[0].phys_y = PHYSICAL_OFFSET_Y + ((float)(h - 1 - p1_y) * DOT_PITCH_MM);
+        out_pts[0].phys_x = origin_x + ((float)p1_x * DOT_PITCH_MM);
+        out_pts[0].phys_y = origin_y + ((float)(h - 1 - p1_y) * DOT_PITCH_MM);
         out_pts[0].pen = p1_pen;
         out_pts[0].is_printed_dot = 1;
 
-        out_pts[1].phys_x = PHYSICAL_OFFSET_X + ((float)p2_x * DOT_PITCH_MM);
-        out_pts[1].phys_y = PHYSICAL_OFFSET_Y + ((float)(h - 1 - p2_y) * DOT_PITCH_MM);
+        out_pts[1].phys_x = origin_x + ((float)p2_x * DOT_PITCH_MM);
+        out_pts[1].phys_y = origin_y + ((float)(h - 1 - p2_y) * DOT_PITCH_MM);
         out_pts[1].pen = p2_pen;
         out_pts[1].is_printed_dot = 1;
         return 0;
@@ -603,13 +638,13 @@ int plotter_find_alignment_points(const color_plan_t *plan,
     int max_x_step = (w > 1) ? (w - 1) : 0;
     int max_y_step = (h > 1) ? (h - 1) : 0;
 
-    out_pts[0].phys_x = PHYSICAL_OFFSET_X;
-    out_pts[0].phys_y = PHYSICAL_OFFSET_Y;
+    out_pts[0].phys_x = origin_x;
+    out_pts[0].phys_y = origin_y;
     out_pts[0].pen = PEN_NONE;
     out_pts[0].is_printed_dot = 0;
 
-    out_pts[1].phys_x = PHYSICAL_OFFSET_X + ((float)max_x_step * DOT_PITCH_MM);
-    out_pts[1].phys_y = PHYSICAL_OFFSET_Y + ((float)max_y_step * DOT_PITCH_MM);
+    out_pts[1].phys_x = origin_x + ((float)max_x_step * DOT_PITCH_MM);
+    out_pts[1].phys_y = origin_y + ((float)max_y_step * DOT_PITCH_MM);
     out_pts[1].pen = PEN_NONE;
     out_pts[1].is_printed_dot = 0;
     return 0;

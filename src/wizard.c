@@ -281,9 +281,11 @@ static size_t list_files_in_dir(const char *dir_path,
 static int prompt_image(wizard_session_t *s, int step, int total_steps, char *out_path, size_t out_size) {
     print_step_header(step, total_steps, "CHOOSE INPUT IMAGE");
     printf("  Pick the picture you want to plot. Supported formats: PNG, JPG, BMP, GIF,\n");
-    printf("  TGA, PPM, PGM. The image is automatically scaled to fit on the paper\n");
-    printf("  (max %d x %d mm), and transparent areas are treated as white paper.\n",
+    printf("  TGA, PPM, PGM. The image is automatically scaled and centered on DIN A5\n");
+    printf("  paper (%d x %d mm, %.0f mm margin -> max %d x %d mm); transparent areas\n",
+           PAPER_WIDTH_MM, PAPER_HEIGHT_MM, PAPER_MARGIN_MM,
            MAX_PRINT_WIDTH_MM, MAX_PRINT_HEIGHT_MM);
+    printf("  are treated as white paper.\n");
 
     for (;;) {
         char **files = NULL;

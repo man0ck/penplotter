@@ -54,16 +54,30 @@ int image_load(const char *filename, image_data_t *out_img);
 void image_free(image_data_t *img);
 
 /**
- * @brief Computes target dot grid dimensions constrained to the physical bed area.
+ * @brief Computes target dot grid dimensions constrained to the DIN A5 printable area.
  *
  * Preserves aspect ratio and keeps 1:1 dot-per-pixel scaling whenever the image
- * already fits within MAX_PRINT_WIDTH_MM x MAX_PRINT_HEIGHT_MM.
+ * already fits within MAX_PRINT_WIDTH_MM x MAX_PRINT_HEIGHT_MM (138 x 185 mm on DIN A5
+ * with 5 mm safety margin).
  *
  * @param orig_width  Source image width in pixels.
  * @param orig_height Source image height in pixels.
  * @return image_dim_t Calculated original and target dot dimensions.
  */
 image_dim_t image_calculate_scaling(int orig_width, int orig_height);
+
+/**
+ * @brief Computes the centered physical front-left origin (mm) for an image on the DIN A5 printable area.
+ *
+ * Centers images narrower or shorter than MAX_PRINT_WIDTH_MM x MAX_PRINT_HEIGHT_MM
+ * symmetrically inside [PHYSICAL_OFFSET_X, PHYSICAL_OFFSET_X + MAX_PRINT_WIDTH_MM - 1]
+ * and [PHYSICAL_OFFSET_Y, PHYSICAL_OFFSET_Y + MAX_PRINT_HEIGHT_MM - 1].
+ *
+ * @param dim          Target dot dimensions of the scaled image.
+ * @param out_origin_x Optional output physical X start coordinate (mm).
+ * @param out_origin_y Optional output physical Y start coordinate (mm).
+ */
+void image_get_print_origin(image_dim_t dim, float *out_origin_x, float *out_origin_y);
 
 /**
  * @brief Computes the alpha-composited average RGB color for a mapped pixel block.

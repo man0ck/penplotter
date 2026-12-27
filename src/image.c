@@ -1,6 +1,7 @@
 #include "image.h"
 #include "config.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -54,20 +55,41 @@ image_dim_t image_calculate_scaling(int orig_width, int orig_height) {
         float scale_y = (float)max_dots_y / (float)orig_height;
         float scale = (scale_y < scale_x) ? scale_y : scale_x;
 
-        dim.target_width = (int)(orig_width * scale);
-        dim.target_height = (int)(orig_height * scale);
+        dim.target_width = (int)lroundf((float)orig_width * scale);
+        dim.target_height = (int)lroundf((float)orig_height * scale);
         if (dim.target_width < 1) {
             dim.target_width = 1;
+        } else if (dim.target_width > max_dots_x) {
+            dim.target_width = max_dots_x;
         }
         if (dim.target_height < 1) {
             dim.target_height = 1;
+        } else if (dim.target_height > max_dots_y) {
+            dim.target_height = max_dots_y;
         }
 
-        printf("Image exceeds maximum print area, new target resolution for printing: %dx%d dots.\n",
-               dim.target_width, dim.target_height);
+        printf("Image exceeds DIN A5 printable area (%dx%d mm), scaled to: %dx%d dots.\n",
+               MAX_PRINT_WIDTH_MM, MAX_PRINT_HEIGHT_MM, dim.target_width, dim.target_height);
     }
 
     return dim;
+}
+
+void image_get_print_origin(image_dim_t dim, float *out_origin_x, float *out_origin_y) {
+    float max_span_x = (float)MAX_PRINT_WIDTH_MM * DOT_PITCH_MM;
+    float max_span_y = (float)MAX_PRINT_HEIGHT_MM * DOT_PITCH_MM;
+    float img_span_x = (float)dim.target_width * DOT_PITCH_MM;
+    float img_span_y = (float)dim.target_height * DOT_PITCH_MM;
+
+    float pad_x = (img_span_x < max_span_x) ? (0.5f * (max_span_x - img_span_x)) : 0.0f;
+    float pad_y = (img_span_y < max_span_y) ? (0.5f * (max_span_y - img_span_y)) : 0.0f;
+
+    if (out_origin_x != NULL) {
+        *out_origin_x = PHYSICAL_OFFSET_X + pad_x;
+    }
+    if (out_origin_y != NULL) {
+        *out_origin_y = PHYSICAL_OFFSET_Y + pad_y;
+    }
 }
 
 rgb_pixel_t image_sample_block_rgb(const image_data_t *img, image_dim_t dim, int target_x, int target_y) {

@@ -47,6 +47,29 @@ typedef struct {
 int plotter_check_firmware_bounds(serial_conn_t *conn, image_dim_t dim);
 
 /**
+ * @brief Applies conservative Z-axis acceleration (M201) and jerk (M205) limits.
+ *
+ * Smooths thousands of short plunge/retract reversals against gravity to prevent
+ * cumulative Z step loss during long plots.
+ *
+ * @param conn Pointer to an active serial connection.
+ * @return int 0 on success, -1 on serial communication failure.
+ */
+int plotter_apply_z_motion_limits(serial_conn_t *conn);
+
+/**
+ * @brief Determines whether an uphill pre-lift move is required before XY travel.
+ *
+ * Compares 0.01 mm rounded Z values (matching G-code output precision) and suppresses
+ * redundant 0.00 mm rounding duplicates as well as tiny sub-PRELIFT_MIN_DELTA_MM micro-lifts.
+ *
+ * @param current_z        Current Z height in millimeters.
+ * @param target_retract_z Target retraction Z height at the next dot in millimeters.
+ * @return int             1 if a pre-lift should be emitted, 0 otherwise.
+ */
+int plotter_should_prelift(float current_z, float target_retract_z);
+
+/**
  * @brief Homes X/Y/Z axes, moves to tool-change zone, and calibrates a pen at Z=VIRTUAL_ZERO_PLANE_Z.
  *
  * @param conn              Pointer to an active serial connection.

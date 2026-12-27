@@ -413,6 +413,14 @@ void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path
 
     float width_mm = (float)plan->dim.target_width * DOT_PITCH_MM;
     float height_mm = (float)plan->dim.target_height * DOT_PITCH_MM;
+    float origin_x = PHYSICAL_OFFSET_X;
+    float origin_y = PHYSICAL_OFFSET_Y;
+    image_get_print_origin(plan->dim, &origin_x, &origin_y);
+    int w_steps = (plan->dim.target_width > 1) ? (plan->dim.target_width - 1) : 0;
+    int h_steps = (plan->dim.target_height > 1) ? (plan->dim.target_height - 1) : 0;
+    float max_x = origin_x + ((float)w_steps * DOT_PITCH_MM);
+    float max_y = origin_y + ((float)h_steps * DOT_PITCH_MM);
+
     double est_sec_per_dot = ui_baseline_sec_per_dot();
     int est_total_sec = (int)((double)plan->total_dots * est_sec_per_dot + 0.5);
     char dur_buf[32];
@@ -421,8 +429,13 @@ void ui_print_dry_run_summary(const color_plan_t *plan, const char *preview_path
     printf("\n========================================================================\n");
     printf("  DRY-RUN SUMMARY (No Printer Connected)\n");
     printf("========================================================================\n");
+    printf("  Paper Format        : DIN A5 (%d x %d mm, %.0f mm margin -> max %d x %d mm)\n",
+           PAPER_WIDTH_MM, PAPER_HEIGHT_MM, PAPER_MARGIN_MM,
+           MAX_PRINT_WIDTH_MM, MAX_PRINT_HEIGHT_MM);
     printf("  Physical Print Area : %.1f x %.1f mm (%d x %d dots at %.1f mm pitch)\n",
            width_mm, height_mm, plan->dim.target_width, plan->dim.target_height, DOT_PITCH_MM);
+    printf("  Centered Bed Bounds : X=%.1f..%.1f mm, Y=%.1f..%.1f mm\n",
+           origin_x, max_x, origin_y, max_y);
     printf("  Active Color Passes : %d\n", plan->active_passes);
     printf("  Total Plotted Dots  : %d\n", plan->total_dots);
     printf("  Estimated Plot Time : ~%s (excluding manual pen swaps)\n", dur_buf);
